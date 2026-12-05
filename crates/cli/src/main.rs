@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use marquee_core::config::{self, Config};
-use marquee_core::db::{self, matching, queries};
+use marquee_core::db::{self, matching, queries, watch};
+use marquee_core::player;
 use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
 use marquee_meta::{Ctx, Event, Outcome, Summary};
@@ -21,6 +22,8 @@ COMMANDS:
     scan                       Scan library folders and update the database
     match [--retry-failed]     Fetch TMDB metadata + artwork for unmatched items and new episodes
     sync                       scan, then match
+    play <PATH|TITLE> [--from-start]
+                               Play with mpv, resuming where you left off; tracks progress
     refresh [TITLE] [--all]    Re-fetch matched shows: ongoing ones by default, all with --all,
                                or those whose title contains TITLE (movies never refresh)
     list [movies|shows|episodes|unknown|unmatched]
@@ -192,6 +195,27 @@ fn run() -> Result<()> {
             let mut conn = db::open(&db_path)?;
             run_scan(&mut conn, &cfg, &cfg_path)?;
             run_match(&mut conn, &cfg, false)?;
+        }
+        "play" => {
+            let from_start = args.rest.iter().any(|a| a == "--from-start");
+            let query = args.rest.iter().find(|a| !a.starts_with("--")).context("play needs a file path or movie title")?;
+            let conn = db::open(&db_path)?;
+            let item = watch::find_playable(&conn, query)?
+                .with_context(|| format!("nothing in the library matches '{query}'"))?;
+            let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
+            match start {
+                Some(s) => println!("Playing {} (resuming at {})", item.title, player::format_time(s)),
+                None => println!("Playing {}", item.title),
+            }
+            let req = player::PlayRequest { source: item.path, title: item.title, target: item.target, start };
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            player::Player::from_config(&cfg).play(&conn, &req, &stop, |e| {
+                if let player::PlayerEvent::Finished { position, duration, watched } = e {
+                    let total = duration.map(|d| format!(" / {}", player::format_time(d))).unwrap_or_default();
+                    let state = if *watched { "watched" } else { "progress saved" };
+                    println!("Stopped at {}{total} — {state}", player::format_time(*position));
+                }
+            })?;
         }
         "refresh" => {
             let all = args.rest.iter().any(|a| a == "--all");

@@ -1493,6 +1493,7 @@ dependencies = [
  "regex-lite",
  "rusqlite",
  "serde",
+ "serde_json",
  "toml",
  "walkdir",
 ]

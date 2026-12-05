@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::Result;
 use crate::model::{
     EpisodeDetail, EpisodeRow, FileRow, MovieDetail, MovieRow, SeasonDetail, ShowDetail, ShowRow, Stats,
+    WatchState,
 };
 use crate::parse::clean::{normalize, sort_key};
 
@@ -299,6 +300,11 @@ pub fn prune_orphans(conn: &Connection) -> Result<()> {
 
 // ---------------------------------------------------------------- reads
 
+/// Watch state from a LEFT JOIN (all NULL = never played).
+fn watch_from(position: Option<f64>, duration: Option<f64>, watched: Option<bool>) -> Option<WatchState> {
+    position.map(|p| WatchState { position: p, duration, watched: watched.unwrap_or(false), last_played: None })
+}
+
 fn opt_u16(v: Option<i64>) -> Option<u16> {
     v.and_then(|y| u16::try_from(y).ok())
 }
@@ -311,8 +317,9 @@ fn opt_u32(v: Option<i64>) -> Option<u32> {
 pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
     let mut stmt = conn.prepare(
         "SELECT m.id, m.title, m.year, m.tmdb_id, m.match_state, COUNT(f.id), m.poster_path,
-                m.poster_cache
+                m.poster_cache, w.position_s, w.duration_s, w.watched
          FROM movies m JOIN files f ON f.movie_id = m.id AND f.missing = 0
+         LEFT JOIN watch_state w ON w.movie_id = m.id
          GROUP BY m.id ORDER BY m.sort_title, m.year",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -325,6 +332,8 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
             file_count: r.get(5)?,
             poster_path: r.get(6)?,
             poster_cache: r.get(7)?,
+            watched: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
+            progress: watch_from(r.get(8)?, r.get(9)?, None).and_then(|w| w.progress()),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -334,12 +343,14 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
 pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
     let mut stmt = conn.prepare(
         "SELECT sh.id, sh.title, sh.year, sh.tmdb_id, sh.match_state,
-                COUNT(DISTINCT se.id), COUNT(DISTINCT e.id), sh.poster_path, sh.poster_cache
+                COUNT(DISTINCT se.id), COUNT(DISTINCT e.id), sh.poster_path, sh.poster_cache,
+                COUNT(DISTINCT CASE WHEN COALESCE(w.watched, 0) = 0 THEN e.id END)
          FROM shows sh
          JOIN seasons se ON se.show_id = sh.id
          JOIN episodes e ON e.season_id = se.id
          JOIN file_episodes fe ON fe.episode_id = e.id
          JOIN files f ON f.id = fe.file_id AND f.missing = 0
+         LEFT JOIN watch_state w ON w.episode_id = e.id
          GROUP BY sh.id ORDER BY sh.sort_title, sh.year",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -353,6 +364,7 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
             episode_count: r.get(6)?,
             poster_path: r.get(7)?,
             poster_cache: r.get(8)?,
+            unwatched_count: r.get(9)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -384,9 +396,10 @@ pub fn list_episodes(conn: &Connection, show_id: i64) -> Result<Vec<EpisodeRow>>
 pub fn movie_detail(conn: &Connection, id: i64) -> Result<Option<MovieDetail>> {
     let detail = conn
         .query_row(
-            "SELECT id, title, original_title, year, tagline, overview, runtime_min, genres, rating,
-                    release_date, tmdb_id, match_state, poster_cache, fanart_cache
-             FROM movies WHERE id = ?1",
+            "SELECT m.id, title, original_title, year, tagline, overview, runtime_min, genres, rating,
+                    release_date, tmdb_id, match_state, poster_cache, fanart_cache,
+                    w.position_s, w.duration_s, w.watched, w.last_played
+             FROM movies m LEFT JOIN watch_state w ON w.movie_id = m.id WHERE m.id = ?1",
             [id],
             |r| {
                 Ok(MovieDetail {
@@ -405,6 +418,10 @@ pub fn movie_detail(conn: &Connection, id: i64) -> Result<Option<MovieDetail>> {
                     poster_cache: r.get(12)?,
                     fanart_cache: r.get(13)?,
                     files: Vec::new(),
+                    watch: watch_from(r.get(14)?, r.get(15)?, r.get(16)?).map(|mut w| {
+                        w.last_played = r.get(17).ok().flatten();
+                        w
+                    }),
                 })
             },
         )
@@ -452,11 +469,12 @@ pub fn show_detail(conn: &Connection, id: i64) -> Result<Option<ShowDetail>> {
     let mut stmt = conn.prepare(
         "SELECT se.season_number, se.title, se.overview, se.poster_cache,
                 e.id, e.episode_number, e.title, e.overview, e.air_date, e.runtime_min, e.still_cache,
-                f.id, f.path, f.size
+                f.id, f.path, f.size, w.position_s, w.duration_s, w.watched, w.last_played
          FROM seasons se
          JOIN episodes e ON e.season_id = se.id
          JOIN file_episodes fe ON fe.episode_id = e.id
          JOIN files f ON f.id = fe.file_id AND f.missing = 0
+         LEFT JOIN watch_state w ON w.episode_id = e.id
          WHERE se.show_id = ?1
          ORDER BY se.season_number, e.episode_number, f.size DESC",
     )?;
@@ -484,6 +502,10 @@ pub fn show_detail(conn: &Connection, id: i64) -> Result<Option<ShowDetail>> {
                 runtime_min: opt_u32(r.get(9)?),
                 still_cache: r.get(10)?,
                 files: Vec::new(),
+                watch: watch_from(r.get(14)?, r.get(15)?, r.get(16)?).map(|mut w| {
+                    w.last_played = r.get(17).ok().flatten();
+                    w
+                }),
             });
         }
         eps.last_mut().unwrap().files.push(FileRow { id: r.get(11)?, path: r.get(12)?, size: r.get(13)? });

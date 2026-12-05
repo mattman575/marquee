@@ -7,13 +7,17 @@
 //! Both report back over one channel and wake the UI with `request_repaint`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
 
 use eframe::egui;
 use marquee_core::config::{self, Config};
+use marquee_core::db::watch::{self, WatchTarget};
 use marquee_core::db::{self, queries};
+use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
 use marquee_core::model::{MovieDetail, MovieRow, ShowDetail, ShowRow};
 use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
@@ -37,6 +41,12 @@ pub enum FromBackend {
     ScanDone,
     /// Sync (scan + match) finished, with a one-line summary.
     SyncDone(String),
+    /// Live playback line ("Playing X — 12:34 / 45:00").
+    Playing(String),
+    /// mpv exited; watch state was saved. Reload what's on screen.
+    PlaybackEnded(String),
+    /// A watched flag changed. Reload what's on screen.
+    WatchChanged,
     Error(String),
 }
 
@@ -44,6 +54,8 @@ pub enum ToReader {
     LoadLibrary,
     Movie(i64),
     Show(i64),
+    Play { file_id: i64, from_start: bool },
+    SetWatched { target: WatchTarget, watched: bool },
 }
 
 /// Sender that wakes the UI after every message.
@@ -138,8 +150,37 @@ fn reader_main(notify: Notify, commands: Receiver<ToReader>, sync_requests: Rece
             .expect("spawn sync thread");
     }
 
+    let playing = Arc::new(AtomicBool::new(false));
     for cmd in commands {
         match cmd {
+            ToReader::Play { file_id, from_start } => {
+                if playing.load(Ordering::Acquire) {
+                    notify.send(FromBackend::Playing("Already playing — close mpv first".into()));
+                    continue;
+                }
+                match watch::playable(&conn, file_id) {
+                    Ok(Some(item)) => {
+                        playing.store(true, Ordering::Release);
+                        let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
+                        let req = PlayRequest { source: item.path, title: item.title, target: item.target, start };
+                        let (n, p, db, flag) = (notify.clone(), Player::from_config(&cfg), db_path.clone(), Arc::clone(&playing));
+                        thread::Builder::new()
+                            .name("marquee-player".into())
+                            .spawn(move || {
+                                let summary = play(&n, &p, &db, &req);
+                                flag.store(false, Ordering::Release);
+                                n.send(FromBackend::PlaybackEnded(summary));
+                            })
+                            .expect("spawn player thread");
+                    }
+                    Ok(None) => notify.send(FromBackend::Error("that file is no longer in the library".into())),
+                    Err(e) => notify.send(FromBackend::Error(e.to_string())),
+                }
+            }
+            ToReader::SetWatched { target, watched } => match watch::set_watched(&conn, &target, watched) {
+                Ok(()) => notify.send(FromBackend::WatchChanged),
+                Err(e) => notify.send(FromBackend::Error(e.to_string())),
+            },
             ToReader::LoadLibrary => send_library(&notify, &conn),
             ToReader::Movie(id) => match queries::movie_detail(&conn, id) {
                 Ok(d) => notify.send(FromBackend::Movie(d.map(Box::new))),
@@ -150,6 +191,37 @@ fn reader_main(notify: Notify, commands: Receiver<ToReader>, sync_requests: Rece
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
             },
         }
+    }
+}
+
+/// Runs one mpv session on the player thread (own DB connection for the
+/// progress writes). Returns the status-bar summary.
+fn play(notify: &Notify, player: &Player, db_path: &std::path::Path, req: &PlayRequest) -> String {
+    let conn = match db::open(db_path) {
+        Ok(c) => c,
+        Err(e) => return format!("Playback failed: {e}"),
+    };
+    let stop = AtomicBool::new(false); // the user stops by closing mpv
+    let mut outcome = String::new();
+    let result = player.play(&conn, req, &stop, |e| match e {
+        PlayerEvent::Started => notify.send(FromBackend::Playing(format!("Playing {}", req.title))),
+        PlayerEvent::Progress { position, duration } => {
+            let total = duration.map(|d| format!(" / {}", format_time(d))).unwrap_or_default();
+            notify.send(FromBackend::Playing(format!("Playing {} — {}{total}", req.title, format_time(*position))));
+        }
+        PlayerEvent::Finished { position, watched, .. } => {
+            outcome = if *watched {
+                format!("Finished {} — marked watched", req.title)
+            } else if *position > 0.0 {
+                format!("Stopped {} at {}", req.title, player::format_time(*position))
+            } else {
+                format!("Closed {}", req.title)
+            };
+        }
+    });
+    match result {
+        Ok(()) => outcome,
+        Err(e) => format!("Playback failed: {e}"),
     }
 }
 

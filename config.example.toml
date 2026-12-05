@@ -8,6 +8,10 @@ tmdb_api_key = ""
 # tmdb_concurrency = 8
 # download_stills = true
 
+# mpv binary and extra arguments.
+# mpv_path = "mpv"
+# mpv_args = ["--fs"]
+
 # Follow symlinks while scanning (default: false).
 # follow_symlinks = false
 

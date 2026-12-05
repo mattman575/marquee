@@ -1,6 +1,7 @@
 pub mod matching;
 pub mod migrations;
 pub mod queries;
+pub mod watch;
 
 use std::path::Path;
 

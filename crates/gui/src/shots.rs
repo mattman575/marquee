@@ -11,6 +11,8 @@ use eframe::egui;
 
 pub enum Step {
     OpenFirstMovie,
+    /// Press Play on the open movie (only with MARQUEE_SCREENSHOTS_PLAY=1).
+    PlayFirstFile,
     ShowsGrid,
     OpenFirstShow,
     Quit,
@@ -23,15 +25,35 @@ pub struct Shots {
     in_flight: Option<Arc<AtomicBool>>,
     started: Instant,
     first_library_frame: Option<f64>,
+    names: Vec<&'static str>,
+    steps: Vec<fn() -> Step>,
 }
 
-const NAMES: &[&str] = &["1-movies-grid", "2-movie-detail", "3-shows-grid", "4-show-detail"];
 
 impl Shots {
     pub fn from_env() -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os("MARQUEE_SCREENSHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
-        Some(Shots { dir, step: 0, settled_frames: 0, in_flight: None, started: *crate::START.get_or_init(Instant::now), first_library_frame: None })
+        let play = std::env::var_os("MARQUEE_SCREENSHOTS_PLAY").is_some();
+        // Screenshot names, and the step to take after each one.
+        let mut names = vec!["1-movies-grid", "2-movie-detail"];
+        let mut steps: Vec<fn() -> Step> = vec![|| Step::OpenFirstMovie];
+        if play {
+            names.push("2b-after-playback");
+            steps.push(|| Step::PlayFirstFile);
+        }
+        names.extend(["3-shows-grid", "4-show-detail"]);
+        steps.extend([(|| Step::ShowsGrid) as fn() -> Step, || Step::OpenFirstShow, || Step::Quit]);
+        Some(Shots {
+            dir,
+            step: 0,
+            settled_frames: 0,
+            in_flight: None,
+            started: *crate::START.get_or_init(Instant::now),
+            first_library_frame: None,
+            names,
+            steps,
+        })
     }
 
     /// Call at the end of every frame. `ready` = library loaded, current view's data
@@ -48,21 +70,17 @@ impl Shots {
                 return None;
             }
             self.in_flight = None;
-            self.step += 1;
             self.settled_frames = 0;
-            return Some(match self.step {
-                1 => Step::OpenFirstMovie,
-                2 => Step::ShowsGrid,
-                3 => Step::OpenFirstShow,
-                _ => {
-                    println!("RSS: {}", rss());
-                    Step::Quit
-                }
-            });
+            let next = self.steps.get(self.step).map_or(Step::Quit, |f| f());
+            self.step += 1;
+            if matches!(next, Step::Quit) {
+                println!("RSS: {}", rss());
+            }
+            return Some(next);
         }
         self.settled_frames = if ready { self.settled_frames + 1 } else { 0 };
         if self.settled_frames >= 15 {
-            let path = self.dir.join(format!("{}.png", NAMES[self.step.min(NAMES.len() - 1)]));
+            let path = self.dir.join(format!("{}.png", self.names[self.step.min(self.names.len() - 1)]));
             let done = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&done);
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {

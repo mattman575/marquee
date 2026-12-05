@@ -8,7 +8,9 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, UiBuilder, Vec2, pos2, vec2,
 };
 use marquee_core::images::{FANART_WIDTHS, POSTER_WIDTHS, STILL_WIDTHS, best_width};
-use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail};
+use marquee_core::db::watch::WatchTarget;
+use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail, WatchState};
+use marquee_core::player::format_time;
 
 use crate::backend::{Backend, FromBackend, Library, Overrides, ToReader};
 use crate::images::{ImageLoader, Key, TextureCache};
@@ -32,6 +34,29 @@ enum View {
     Grid,
     Movie { id: i64, detail: Loading<MovieDetail> },
     Show { id: i64, detail: Loading<ShowDetail>, season: usize },
+}
+
+/// Something a page asked for; carried out after drawing.
+enum Action {
+    Play { file_id: i64, from_start: bool },
+    SetWatched { target: WatchTarget, watched: bool },
+}
+
+/// Corner decoration on a grid card.
+#[derive(Clone, Copy)]
+enum Badge {
+    None,
+    Watched,
+    Progress(f32),
+    Unwatched(i64),
+}
+
+struct Card<'a> {
+    id: i64,
+    title: &'a str,
+    sub: String,
+    poster: Option<&'a str>,
+    badge: Badge,
 }
 
 enum Loading<T> {
@@ -72,6 +97,8 @@ pub struct MarqueeApp {
     view: View,
     status: String,
     syncing: bool,
+    /// Live playback line while mpv is open.
+    playing: Option<String>,
     shots: Option<Shots>,
 }
 
@@ -92,6 +119,7 @@ impl MarqueeApp {
             view: View::Grid,
             status: String::new(),
             syncing: false,
+            playing: None,
             shots: Shots::from_env(),
         }
     }
@@ -132,19 +160,41 @@ impl MarqueeApp {
                 FromBackend::SyncDone(summary) => {
                     self.syncing = false;
                     self.status = summary;
-                    self.backend.send(ToReader::LoadLibrary);
                     self.art.textures.clear_failed();
-                    match &self.view {
-                        View::Movie { id, .. } => self.backend.send(ToReader::Movie(*id)),
-                        View::Show { id, .. } => self.backend.send(ToReader::Show(*id)),
-                        View::Grid => {}
-                    }
+                    self.reload();
                 }
+                FromBackend::Playing(line) => self.playing = Some(line),
+                FromBackend::PlaybackEnded(summary) => {
+                    self.playing = None;
+                    self.status = summary;
+                    self.reload();
+                }
+                FromBackend::WatchChanged => self.reload(),
                 FromBackend::Error(e) => {
                     self.syncing = false;
                     self.status = format!("Error: {e}");
                 }
             }
+        }
+    }
+
+    /// Re-query the library and whatever detail page is open.
+    fn reload(&self) {
+        self.backend.send(ToReader::LoadLibrary);
+        match &self.view {
+            View::Movie { id, .. } => self.backend.send(ToReader::Movie(*id)),
+            View::Show { id, .. } => self.backend.send(ToReader::Show(*id)),
+            View::Grid => {}
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Play { file_id, from_start } => {
+                self.playing = Some("Starting mpv…".into());
+                self.backend.send(ToReader::Play { file_id, from_start });
+            }
+            Action::SetWatched { target, watched } => self.backend.send(ToReader::SetWatched { target, watched }),
         }
     }
 
@@ -182,7 +232,10 @@ impl MarqueeApp {
                 if self.syncing {
                     ui.spinner();
                 }
-                ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate());
+                match &self.playing {
+                    Some(line) => ui.add(egui::Label::new(RichText::new(line).color(ui.visuals().selection.stroke.color)).truncate()),
+                    None => ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate()),
+                };
             });
         });
     }
@@ -220,13 +273,24 @@ impl eframe::App for MarqueeApp {
                     return;
                 };
                 let mut open: Option<(Tab, i64)> = None;
+                let mut action: Option<Action> = None;
                 match &mut self.view {
                     View::Grid => {
                         let clicked = match self.tab {
                             Tab::Movies => grid(ui, &mut self.art, "movies", library.movies.len(), |i| {
                                 let m = &library.movies[i];
-                                let sub = m.year.map(|y| y.to_string()).unwrap_or_default();
-                                (m.id, m.title.as_str(), sub, m.poster_cache.as_deref())
+                                let badge = match (m.watched, m.progress) {
+                                    (_, Some(p)) => Badge::Progress(p),
+                                    (true, None) => Badge::Watched,
+                                    _ => Badge::None,
+                                };
+                                Card {
+                                    id: m.id,
+                                    title: &m.title,
+                                    sub: m.year.map(|y| y.to_string()).unwrap_or_default(),
+                                    poster: m.poster_cache.as_deref(),
+                                    badge,
+                                }
                             }),
                             Tab::Shows => grid(ui, &mut self.art, "shows", library.shows.len(), |i| {
                                 let s = &library.shows[i];
@@ -235,7 +299,8 @@ impl eframe::App for MarqueeApp {
                                     Some(y) => format!("{y} · {seasons}"),
                                     None => seasons,
                                 };
-                                (s.id, s.title.as_str(), sub, s.poster_cache.as_deref())
+                                let badge = if s.unwatched_count == 0 { Badge::Watched } else { Badge::Unwatched(s.unwatched_count) };
+                                Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge }
                             }),
                         };
                         if let Some(id) = clicked {
@@ -251,7 +316,7 @@ impl eframe::App for MarqueeApp {
                         }
                     }
                     View::Movie { detail, .. } => match detail {
-                        Loading::Ready(d) => movie_page(ui, &mut self.art, d),
+                        Loading::Ready(d) => movie_page(ui, &mut self.art, d, &mut action),
                         Loading::Pending => centered(ui, |ui| {
                             ui.spinner();
                         }),
@@ -260,7 +325,7 @@ impl eframe::App for MarqueeApp {
                         }),
                     },
                     View::Show { detail, season, .. } => match detail {
-                        Loading::Ready(d) => show_page(ui, &mut self.art, d, season),
+                        Loading::Ready(d) => show_page(ui, &mut self.art, d, season, &mut action),
                         Loading::Pending => centered(ui, |ui| {
                             ui.spinner();
                         }),
@@ -274,6 +339,9 @@ impl eframe::App for MarqueeApp {
                     Some((Tab::Shows, id)) => self.open_show(id),
                     None => {}
                 }
+                if let Some(a) = action {
+                    self.act(a);
+                }
             });
 
         let art_settled = self.art.wants.is_empty();
@@ -281,11 +349,19 @@ impl eframe::App for MarqueeApp {
 
         if let Some(shots) = &mut self.shots {
             let view_ready = detail_state(&self.view) != Some(false);
-            let ready = self.library.is_some() && art_settled && view_ready;
+            let ready = self.library.is_some() && art_settled && view_ready && self.playing.is_none();
             match shots.frame(&ctx, self.library.is_some(), ready) {
                 Some(Step::OpenFirstMovie) => {
                     if let Some(id) = self.library.as_ref().and_then(|l| l.movies.first()).map(|m| m.id) {
                         self.open_movie(id);
+                    }
+                }
+                Some(Step::PlayFirstFile) => {
+                    if let View::Movie { detail: Loading::Ready(d), .. } = &self.view
+                        && let Some(f) = d.files.first()
+                    {
+                        let file_id = f.id;
+                        self.act(Action::Play { file_id, from_start: false });
                     }
                 }
                 Some(Step::ShowsGrid) => {
@@ -322,7 +398,7 @@ fn grid<'a>(
     art: &mut Art,
     id_salt: &str,
     count: usize,
-    item: impl Fn(usize) -> (i64, &'a str, String, Option<&'a str>),
+    item: impl Fn(usize) -> Card<'a>,
 ) -> Option<i64> {
     if count == 0 {
         return None;
@@ -348,9 +424,9 @@ fn grid<'a>(
                     if i >= count {
                         break;
                     }
-                    let (id, title, sub, poster) = item(i);
-                    if card(ui, art, vec2(card_w, poster_h), title, &sub, poster) {
-                        clicked = Some(id);
+                    let c = item(i);
+                    if card(ui, art, vec2(card_w, poster_h), &c) {
+                        clicked = Some(c.id);
                     }
                 }
             });
@@ -359,7 +435,8 @@ fn grid<'a>(
     clicked
 }
 
-fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, title: &str, sub: &str, poster: Option<&str>) -> bool {
+fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, c: &Card<'_>) -> bool {
+    let (title, sub, poster) = (c.title, c.sub.as_str(), c.poster);
     let (rect, resp) = ui.allocate_exact_size(vec2(poster_size.x, poster_size.y + CARD_TEXT_H), Sense::click());
     if !ui.is_rect_visible(rect) {
         return false;
@@ -369,6 +446,7 @@ fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, title: &str, sub: &
         Some(tex) => paint_cover(ui, &tex, poster_rect, Color32::WHITE),
         None => placeholder(ui, poster_rect, title),
     }
+    paint_badge(ui, poster_rect, c.badge);
     if resp.hovered() {
         ui.painter().rect_stroke(
             poster_rect,
@@ -383,6 +461,85 @@ fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, title: &str, sub: &
     let text2 = text.translate(vec2(0.0, 17.0));
     ui.put(text2, egui::Label::new(RichText::new(sub).weak().size(12.0)).truncate().selectable(false));
     resp.clicked()
+}
+
+fn accent(ui: &egui::Ui) -> Color32 {
+    ui.visuals().selection.bg_fill
+}
+
+/// Watched check / unwatched count in the top-right corner, progress along the bottom.
+fn paint_badge(ui: &egui::Ui, rect: Rect, badge: Badge) {
+    let painter = ui.painter();
+    let corner = pos2(rect.max.x - 16.0, rect.min.y + 16.0);
+    match badge {
+        Badge::None => {}
+        Badge::Watched => paint_check(ui, corner, 11.0),
+        Badge::Unwatched(n) => {
+            let galley = painter.layout_no_wrap(n.to_string(), FontId::proportional(13.0), Color32::WHITE);
+            let w = (galley.size().x + 12.0).max(22.0);
+            let pill = Rect::from_center_size(pos2(rect.max.x - 8.0 - w / 2.0, corner.y), vec2(w, 22.0));
+            painter.rect_filled(pill, 11, accent(ui));
+            painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        }
+        Badge::Progress(p) => paint_progress(ui, rect, p),
+    }
+}
+
+fn paint_check(ui: &egui::Ui, center: egui::Pos2, r: f32) {
+    let painter = ui.painter();
+    painter.circle_filled(center, r, accent(ui));
+    let stroke = Stroke::new(2.2, Color32::WHITE);
+    let (a, b, c) = (
+        center + vec2(-r * 0.45, 0.0),
+        center + vec2(-r * 0.12, r * 0.35),
+        center + vec2(r * 0.48, -r * 0.35),
+    );
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, c], stroke);
+}
+
+fn paint_progress(ui: &egui::Ui, rect: Rect, progress: f32) {
+    let bar = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 5.0), rect.max);
+    ui.painter().rect_filled(bar, CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: RADIUS }, Color32::from_black_alpha(170));
+    let fill = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * progress.clamp(0.0, 1.0), bar.max.y));
+    ui.painter().rect_filled(fill, CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: 0 }, accent(ui));
+}
+
+/// Primary + secondary play buttons and the watched toggle.
+fn play_controls(ui: &mut egui::Ui, file_id: Option<i64>, label: &str, watch: Option<&WatchState>, target: WatchTarget, action: &mut Option<Action>) {
+    let resume = watch.and_then(|w| w.resume_point());
+    let watched = watch.is_some_and(|w| w.watched);
+    ui.horizontal(|ui| {
+        if let Some(file_id) = file_id {
+            let text = match resume {
+                Some(r) => format!("Resume {label}from {}", format_time(r)),
+                None => format!("Play {label}").trim_end().to_owned(),
+            };
+            let play = egui::Button::new(RichText::new(text).size(16.0).strong().color(Color32::WHITE))
+                .fill(accent(ui))
+                .min_size(vec2(110.0, 34.0));
+            if ui.add(play).clicked() {
+                *action = Some(Action::Play { file_id, from_start: false });
+            }
+            if resume.is_some() && ui.add(egui::Button::new("Play from start").min_size(vec2(0.0, 34.0))).clicked() {
+                *action = Some(Action::Play { file_id, from_start: true });
+            }
+        }
+        let toggle = if watched { "Mark unwatched" } else { "Mark watched" };
+        if ui.add(egui::Button::new(toggle).min_size(vec2(0.0, 34.0))).clicked() {
+            *action = Some(Action::SetWatched { target, watched: !watched });
+        }
+        if watched {
+            let (r, _) = ui.allocate_exact_size(vec2(22.0, 34.0), Sense::hover());
+            paint_check(ui, r.center(), 9.0);
+            ui.label(RichText::new("Watched").weak());
+        }
+    });
+    if let Some(p) = watch.and_then(|w| w.progress()) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(360.0), 5.0), Sense::hover());
+        ui.painter().rect_filled(r, 2, Color32::from_white_alpha(30));
+        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * p, r.height())), 2, accent(ui));
+    }
 }
 
 /// Draw `tex` filling `rect`, cropping (not stretching) to keep its aspect ratio.
@@ -526,11 +683,14 @@ fn unmatched_note(ui: &mut egui::Ui, state: &str) {
     }
 }
 
-fn files_section(ui: &mut egui::Ui, files: &[FileRow]) {
+fn files_section(ui: &mut egui::Ui, files: &[FileRow], action: &mut Option<Action>) {
     ui.add_space(18.0);
-    ui.label(RichText::new(if files.len() == 1 { "File" } else { "Files" }).strong());
+    ui.label(RichText::new(if files.len() == 1 { "File" } else { "Versions" }).strong());
     for f in files {
         ui.horizontal(|ui| {
+            if files.len() > 1 && ui.small_button("Play").clicked() {
+                *action = Some(Action::Play { file_id: f.id, from_start: false });
+            }
             ui.label(RichText::new(fmt_size(f.size)).weak().monospace());
             ui.add(egui::Label::new(RichText::new(&f.path).monospace().small()).truncate())
                 .on_hover_text(&f.path);
@@ -538,11 +698,13 @@ fn files_section(ui: &mut egui::Ui, files: &[FileRow]) {
     }
 }
 
-fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail) {
+fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail, action: &mut Option<Action>) {
     ScrollArea::vertical().id_salt(("movie", d.id)).auto_shrink([false, false]).show(ui, |ui| {
         let meta = meta_line(&[d.year.map(|y| y.to_string()), runtime(d.runtime_min), d.genres.clone(), rating(d.rating)]);
         hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
         body(ui, |ui| {
+            play_controls(ui, d.files.first().map(|f| f.id), "", d.watch.as_ref(), WatchTarget::Movie(d.id), action);
+            ui.add_space(14.0);
             if let Some(o) = &d.original_title {
                 ui.label(RichText::new(o).weak());
             }
@@ -554,12 +716,20 @@ fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail) {
                 ui.label(RichText::new(o).size(15.0));
             }
             unmatched_note(ui, &d.match_state);
-            files_section(ui, &d.files);
+            files_section(ui, &d.files, action);
         });
     });
 }
 
-fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usize) {
+/// First unwatched episode, specials last (seasons are already ordered that way).
+fn next_up(d: &ShowDetail) -> Option<(u32, &EpisodeDetail)> {
+    d.seasons
+        .iter()
+        .flat_map(|s| s.episodes.iter().map(move |e| (s.number, e)))
+        .find(|(_, e)| !e.watch.as_ref().is_some_and(|w| w.watched))
+}
+
+fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usize, action: &mut Option<Action>) {
     ScrollArea::vertical().id_salt(("show", d.id)).auto_shrink([false, false]).show(ui, |ui| {
         let meta = meta_line(&[
             d.year.map(|y| y.to_string()),
@@ -569,6 +739,18 @@ fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usiz
         ]);
         hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
         body(ui, |ui| {
+            if let Some((s, e)) = next_up(d) {
+                let label = format!("S{s:02}E{:02} ", e.number);
+                play_controls(
+                    ui,
+                    e.files.first().map(|f| f.id),
+                    &label,
+                    e.watch.as_ref(),
+                    WatchTarget::Episodes(vec![e.id]),
+                    action,
+                );
+                ui.add_space(14.0);
+            }
             if let Some(o) = &d.original_title {
                 ui.label(RichText::new(o).weak());
             }
@@ -600,17 +782,20 @@ fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usiz
             }
             ui.add_space(12.0);
             for e in &s.episodes {
-                episode_row(ui, art, e);
+                episode_row(ui, art, e, action);
                 ui.add_space(10.0);
             }
         });
     });
 }
 
-fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail) {
+fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail, action: &mut Option<Action>) {
     let still = vec2(192.0, 108.0);
-    ui.horizontal_top(|ui| {
-        let (rect, _) = ui.allocate_exact_size(still, Sense::hover());
+    let watched = e.watch.as_ref().is_some_and(|w| w.watched);
+    let resume = e.watch.as_ref().and_then(|w| w.resume_point());
+    let file = e.files.first().map(|f| f.id);
+    let row = ui.horizontal_top(|ui| {
+        let (rect, still_resp) = ui.allocate_exact_size(still, Sense::click());
         // Only rows on screen request their still.
         if ui.is_rect_visible(rect) {
             match art.get(e.still_cache.as_deref(), STILL_WIDTHS, still.x) {
@@ -626,12 +811,29 @@ fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail) {
                     );
                 }
             }
+            if watched {
+                paint_check(ui, pos2(rect.max.x - 14.0, rect.min.y + 14.0), 10.0);
+            }
+            if let Some(p) = e.watch.as_ref().and_then(|w| w.progress()) {
+                paint_progress(ui, rect, p);
+            }
+            if still_resp.hovered() && file.is_some() {
+                ui.painter().rect_filled(rect, RADIUS, Color32::from_black_alpha(110));
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Play", FontId::proportional(18.0), Color32::WHITE);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        if let Some(file_id) = file
+            && still_resp.clicked()
+        {
+            *action = Some(Action::Play { file_id, from_start: false });
         }
         ui.add_space(8.0);
         ui.vertical(|ui| {
             let title = e.title.clone().unwrap_or_else(|| format!("Episode {}", e.number));
             ui.label(RichText::new(format!("{}.  {title}", e.number)).strong().size(15.0));
-            let mut meta = meta_line(&[e.air_date.clone(), runtime(e.runtime_min)]);
+            let resume_text = resume.map(|r| format!("resume at {}", format_time(r)));
+            let mut meta = meta_line(&[e.air_date.clone(), runtime(e.runtime_min), resume_text]);
             if e.files.len() > 1 {
                 meta = meta_line(&[Some(meta), Some(format!("{} versions", e.files.len()))]);
             }
@@ -644,5 +846,19 @@ fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail) {
         })
         .response
         .on_hover_text(e.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\n"));
+    });
+    // Right-click anywhere on the row.
+    row.response.interact(Sense::click()).context_menu(|ui| {
+        if let Some(file_id) = file {
+            if ui.button(if resume.is_some() { "Resume" } else { "Play" }).clicked() {
+                *action = Some(Action::Play { file_id, from_start: false });
+            }
+            if resume.is_some() && ui.button("Play from start").clicked() {
+                *action = Some(Action::Play { file_id, from_start: true });
+            }
+        }
+        if ui.button(if watched { "Mark unwatched" } else { "Mark watched" }).clicked() {
+            *action = Some(Action::SetWatched { target: WatchTarget::Episodes(vec![e.id]), watched: !watched });
+        }
     });
 }

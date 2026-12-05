@@ -1,5 +1,14 @@
 //! Plain row types returned by library queries.
 
+/// Resume position / watched flag of one item (see `db::watch`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchState {
+    pub position: f64,
+    pub duration: Option<f64>,
+    pub watched: bool,
+    pub last_played: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MovieRow {
     pub id: i64,
@@ -11,6 +20,9 @@ pub struct MovieRow {
     pub poster_path: Option<String>,
     /// Image-cache stem (see `images`).
     pub poster_cache: Option<String>,
+    pub watched: bool,
+    /// 0..1 when partially watched.
+    pub progress: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +36,7 @@ pub struct ShowRow {
     pub episode_count: i64,
     pub poster_path: Option<String>,
     pub poster_cache: Option<String>,
+    pub unwatched_count: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +85,7 @@ pub struct MovieDetail {
     pub poster_cache: Option<String>,
     pub fanart_cache: Option<String>,
     pub files: Vec<FileRow>,
+    pub watch: Option<WatchState>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,4 +125,5 @@ pub struct EpisodeDetail {
     pub runtime_min: Option<u32>,
     pub still_cache: Option<String>,
     pub files: Vec<FileRow>,
+    pub watch: Option<WatchState>,
 }

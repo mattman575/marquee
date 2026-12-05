@@ -13,7 +13,7 @@ new/unmatched items; a background scan diffs disk vs DB.
 - [x] M1 — workspace, config, scanner, filename parser, SQLite schema, CLI
 - [x] M2 — TMDB matching + image cache
 - [x] M3 — egui poster grid + detail view
-- [ ] M4 — mpv launch + resume tracking
+- [x] M4 — mpv launch + resume tracking
 - [ ] M5 — file watcher, fix match, search/filter
 - [ ] M6 — embedded libmpv
 
@@ -25,6 +25,7 @@ cargo build --release
 ./target/release/marquee scan          # first run writes ~/.config/marquee/config.toml
 ./target/release/marquee match         # TMDB metadata + artwork for new/unmatched items only
 ./target/release/marquee sync          # scan + match
+./target/release/marquee play "heat"   # play with mpv, resuming where you left off (--from-start)
 ./target/release/marquee refresh       # re-fetch ongoing shows (or: refresh "Title", refresh --all)
 ./target/release/marquee match --retry-failed
 ./target/release/marquee list          # movies + shows (DB only, no disk walk)
@@ -88,3 +89,19 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
 - `Esc` or mouse back button returns to the grid. Wayland app id: `marquee`.
 - `MARQUEE_SCREENSHOTS=<dir> marquee-gui` saves screenshots of grid/detail pages,
   prints startup time and RSS, then exits (used for visual checks).
+
+## Playback
+
+- `mpv` is spawned with `--input-ipc-server`; marquee polls `time-pos` once a
+  second over the JSON IPC socket, observes `duration`, and saves progress every
+  10 s and when mpv exits. ≥ 90 % watched (or end of file) marks the item watched
+  and clears its resume point. Resume is offered from 30 s onwards.
+- Watch state belongs to the movie/episode, not the file: replacing a file keeps
+  progress, and a multi-episode file updates every episode in it.
+- marquee passes `--resume-playback=no` so its DB, not mpv's watch_later, decides
+  where playback starts. Extra flags: `mpv_args = ["--fs"]`; binary: `mpv_path`.
+- GUI: Play / Resume / Play from start / Mark (un)watched on movie pages; "next up"
+  on show pages; click an episode still to play it, right-click for more. Grid
+  cards show a watched check, a progress bar, or a show's unwatched count.
+- Integration test with the real mpv (headless):
+  `cargo test -p marquee-core real_mpv -- --ignored`

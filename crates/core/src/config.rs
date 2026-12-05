@@ -40,6 +40,9 @@ fn default_language() -> String {
 fn default_concurrency() -> usize {
     8
 }
+fn default_mpv() -> String {
+    "mpv".into()
+}
 fn default_true() -> bool {
     true
 }
@@ -64,6 +67,12 @@ pub struct Config {
     /// Download episode stills (one small image per owned episode; default true).
     #[serde(default = "default_true")]
     pub download_stills: bool,
+    /// mpv binary (default "mpv").
+    #[serde(default = "default_mpv")]
+    pub mpv_path: String,
+    /// Extra mpv arguments, e.g. ["--fs", "--profile=gpu-hq"].
+    #[serde(default)]
+    pub mpv_args: Vec<String>,
     #[serde(default, rename = "library")]
     pub libraries: Vec<Library>,
 }
@@ -77,6 +86,8 @@ impl Default for Config {
             language: default_language(),
             tmdb_concurrency: default_concurrency(),
             download_stills: true,
+            mpv_path: default_mpv(),
+            mpv_args: Vec::new(),
             libraries: Vec::new(),
         }
     }
@@ -146,5 +157,7 @@ mod tests {
         assert_eq!(cfg.language, "en-US");
         assert_eq!(cfg.tmdb_concurrency, 8);
         assert!(cfg.download_stills);
+        assert_eq!(cfg.mpv_path, "mpv");
+        assert!(cfg.mpv_args.is_empty());
     }
 }
