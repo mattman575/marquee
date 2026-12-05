@@ -80,6 +80,12 @@ pub fn set_file_episodes(conn: &Connection, file_id: i64, episode_ids: &[i64]) -
     Ok(())
 }
 
+/// A library folder was removed from the config: hide everything under it
+/// (rows and watch state stay, so re-adding the folder brings it all back).
+pub fn hide_library_root(conn: &Connection, root: &str) -> Result<usize> {
+    Ok(conn.execute("UPDATE files SET missing = 1 WHERE library_root = ?1 AND missing = 0", [root])?)
+}
+
 pub fn set_missing(conn: &Connection, ids: &[i64], missing: bool) -> Result<()> {
     let mut stmt = conn.prepare_cached("UPDATE files SET missing = ?2 WHERE id = ?1")?;
     for id in ids {

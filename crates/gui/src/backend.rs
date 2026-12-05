@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Instant;
 
 use eframe::egui;
-use marquee_core::config::{self, Config, PlayerMode};
+use marquee_core::config::{self, Config, LibraryKind, PlayerMode};
 use marquee_core::db::watch::{self, WatchTarget};
 use marquee_core::db::{self, queries};
 use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
@@ -60,6 +60,10 @@ pub enum FromBackend {
     /// A fix-match finished. `result` is the surviving row id (differs from
     /// `old_id` when merged into an existing entry).
     Fixed { shows: bool, old_id: i64, title: String, result: Result<i64, String> },
+    /// The configured library folders (at startup and after every change).
+    Libraries(Vec<config::Library>),
+    /// Adding/removing a library folder failed.
+    FolderError(String),
     /// Folder watcher is running (`dirs` watched).
     Watching { dirs: usize, warnings: Vec<String> },
     Error(String),
@@ -79,6 +83,8 @@ pub enum SyncJob {
     /// The folder watcher saw `events` relevant changes.
     Changed(usize),
     Fix { shows: bool, id: i64, tmdb_id: u32, title: String },
+    /// Library folders changed: use this config from now on, then sync.
+    Reconfigure(Box<Config>),
 }
 
 pub enum ToReader {
@@ -91,6 +97,8 @@ pub enum ToReader {
     PlayExternal(PlayRequest),
     SetWatched { target: WatchTarget, watched: bool },
     Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
+    AddLibrary { path: PathBuf, kind: LibraryKind },
+    RemoveLibrary(PathBuf),
 }
 
 /// Sender that wakes the UI after every message.
@@ -154,9 +162,8 @@ fn load_config(overrides: &Overrides) -> Result<(Config, PathBuf), (PathBuf, Str
         Some(p) => p.clone(),
         None => config::default_config_path().map_err(|e| (PathBuf::new(), e.to_string()))?,
     };
-    if !path.exists() {
-        return Err((path, "No config file yet. Run `marquee scan` once to create one, then add your library folders.".into()));
-    }
+    // First run: start from the documented defaults; folders are added in the app.
+    config::ensure_exists(&path).map_err(|e| (path.clone(), format!("could not create the config file: {e}")))?;
     let mut cfg = Config::load(&path).map_err(|e| (path.clone(), e.to_string()))?;
     if let Some(db) = &overrides.db {
         cfg.db_path = Some(db.clone());
@@ -171,7 +178,7 @@ fn reader_main(
     sync_requests: Receiver<SyncJob>,
     overrides: Overrides,
 ) {
-    let (cfg, _path) = match load_config(&overrides) {
+    let (mut cfg, cfg_path) = match load_config(&overrides) {
         Ok(c) => c,
         Err((path, message)) => {
             notify.send(FromBackend::NoConfig { path, message });
@@ -194,16 +201,15 @@ fn reader_main(
         mpv_args: cfg.mpv_args.clone(),
         db_path: db_path.clone(),
     }));
-    if !cfg.libraries.is_empty() {
+    notify.send(FromBackend::Libraries(cfg.libraries.clone()));
+    {
         let (n, c, p) = (notify.clone(), cfg.clone(), db_path.clone());
         thread::Builder::new()
             .name("marquee-sync".into())
             .spawn(move || sync_main(n, c, p, sync_requests))
             .expect("spawn sync thread");
-        if cfg.watch {
-            start_watcher(&notify, &cfg, sync_tx);
-        }
     }
+    let mut watcher = if cfg.watch { start_watcher(&notify, &cfg, sync_tx.clone()) } else { None };
     let lookup = (cfg.tmdb_api_key.is_some()).then(|| {
         let (tx, rx) = mpsc::channel();
         let (n, c) = (notify.clone(), cfg.clone());
@@ -241,6 +247,32 @@ fn reader_main(
                     result: Err("No TMDB API key: set tmdb_api_key in the config to search TMDB.".into()),
                 }),
             },
+            ToReader::AddLibrary { path, kind } => {
+                match config::add_library(&cfg_path, &path, kind) {
+                    Ok(()) => notify.send(FromBackend::Status(format!("Added {} — scanning…", path.display()))),
+                    Err(e) => {
+                        notify.send(FromBackend::FolderError(e.to_string()));
+                        continue;
+                    }
+                }
+                reconfigure(&notify, &cfg_path, &overrides, &mut cfg, &mut watcher, &sync_tx);
+            }
+            ToReader::RemoveLibrary(path) => {
+                match config::remove_library(&cfg_path, &path) {
+                    Ok(true) => {
+                        if let Some(root) = path.to_str() {
+                            let _ = queries::hide_library_root(&conn, root);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        notify.send(FromBackend::FolderError(e.to_string()));
+                        continue;
+                    }
+                }
+                reconfigure(&notify, &cfg_path, &overrides, &mut cfg, &mut watcher, &sync_tx);
+                send_library(&notify, &conn);
+            }
             ToReader::LoadLibrary => send_library(&notify, &conn),
             ToReader::Movie(id) => match queries::movie_detail(&conn, id) {
                 Ok(d) => notify.send(FromBackend::Movie(d.map(Box::new))),
@@ -310,7 +342,39 @@ fn send_library(notify: &Notify, conn: &Connection) {
     }
 }
 
-fn start_watcher(notify: &Notify, cfg: &Config, sync: Sender<SyncJob>) {
+/// Library folders changed on disk: reload the config, tell the UI, restart the
+/// watcher on the new set of folders and have the sync thread rescan.
+fn reconfigure(
+    notify: &Notify,
+    cfg_path: &std::path::Path,
+    overrides: &Overrides,
+    cfg: &mut Config,
+    watcher: &mut Option<watcher::Stopper>,
+    sync: &Sender<SyncJob>,
+) {
+    let mut fresh = match Config::load(cfg_path) {
+        Ok(c) => c,
+        Err(e) => return notify.send(FromBackend::FolderError(e.to_string())),
+    };
+    if let Some(db) = &overrides.db {
+        fresh.db_path = Some(db.clone());
+    }
+    *cfg = fresh;
+    notify.send(FromBackend::Libraries(cfg.libraries.clone()));
+    if let Some(w) = watcher.take() {
+        w.stop();
+    }
+    if cfg.watch {
+        *watcher = start_watcher(notify, cfg, sync.clone());
+    }
+    let _ = sync.send(SyncJob::Reconfigure(Box::new(cfg.clone())));
+}
+
+fn start_watcher(notify: &Notify, cfg: &Config, sync: Sender<SyncJob>) -> Option<watcher::Stopper> {
+    if cfg.libraries.is_empty() {
+        notify.send(FromBackend::Watching { dirs: 0, warnings: Vec::new() });
+        return None;
+    }
     let roots = cfg.libraries.iter().map(|l| l.path.clone()).collect();
     let n = notify.clone();
     let result = watcher::spawn(roots, cfg.follow_symlinks, watcher::DEBOUNCE, move |changes| {
@@ -320,8 +384,14 @@ fn start_watcher(notify: &Notify, cfg: &Config, sync: Sender<SyncJob>) {
         }
     });
     match result {
-        Ok(w) => notify.send(FromBackend::Watching { dirs: w.dirs, warnings: w.warnings }),
-        Err(e) => notify.send(FromBackend::Watching { dirs: 0, warnings: vec![format!("folder watcher unavailable: {e}")] }),
+        Ok(w) => {
+            notify.send(FromBackend::Watching { dirs: w.dirs, warnings: w.warnings });
+            w.stop
+        }
+        Err(e) => {
+            notify.send(FromBackend::Watching { dirs: 0, warnings: vec![format!("folder watcher unavailable: {e}")] });
+            None
+        }
     }
 }
 
@@ -342,14 +412,14 @@ fn lookup_main(notify: Notify, cfg: Config, requests: Receiver<(bool, String, Op
     }
 }
 
-fn sync_main(notify: Notify, cfg: Config, db_path: PathBuf, requests: Receiver<SyncJob>) {
+fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiver<SyncJob>) {
     let mut conn = match db::open(&db_path) {
         Ok(c) => c,
         Err(e) => return notify.send(FromBackend::Error(e.to_string())),
     };
     let rt = marquee_meta::runtime();
     let ctx = Ctx::from_config(&cfg).ok(); // no key: scan only
-    let mut jobs = vec![SyncJob::Sync];
+    let mut jobs = if cfg.libraries.is_empty() { Vec::new() } else { vec![SyncJob::Sync] };
     loop {
         // Fixes run first (someone is waiting on them); any number of sync
         // requests that queued up collapse into one sync.
@@ -358,6 +428,10 @@ fn sync_main(notify: Notify, cfg: Config, db_path: PathBuf, requests: Receiver<S
         for job in jobs.drain(..) {
             match job {
                 SyncJob::Sync => sync = true,
+                SyncJob::Reconfigure(c) => {
+                    cfg = *c;
+                    sync = true;
+                }
                 SyncJob::Changed(n) => changed = Some(changed.unwrap_or(0usize).saturating_add(n)),
                 SyncJob::Fix { shows, id, tmdb_id, title } => {
                     let result = match &ctx {

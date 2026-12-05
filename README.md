@@ -21,8 +21,10 @@ new/unmatched items; a background scan diffs disk vs DB.
 
 ```sh
 cargo build --release
-./target/release/marquee-gui           # the app: shows the DB instantly, syncs in the background
-./target/release/marquee scan          # first run writes ~/.config/marquee/config.toml
+./target/release/marquee-gui           # the app: first run asks for your media folder
+./target/release/marquee add ~/Videos  # or add folders from the CLI (--kind movies|tv|mixed)
+./target/release/marquee folders       # list library folders (remove FOLDER to drop one)
+./target/release/marquee scan          # scan library folders into the DB
 ./target/release/marquee match         # TMDB metadata + artwork for new/unmatched items only
 ./target/release/marquee sync          # scan + match
 ./target/release/marquee play "heat"   # play with mpv, resuming where you left off (--from-start)
@@ -38,7 +40,11 @@ cargo build --release
 ./target/release/marquee stats
 ```
 
-See `config.example.toml` for the config format.
+Library folders live in `~/.config/marquee/config.toml` (created on first run;
+see `config.example.toml`). The app's **Folders** button and `marquee add/remove`
+edit only the `[[library]]` blocks, keeping your other settings and comments.
+Removing a folder hides its items; watch progress stays in the DB and comes back
+if the folder is added again. Folders can't overlap (one inside another).
 
 ## Layout
 
@@ -90,6 +96,10 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
   are dropped), and GPU textures live in an LRU (300 entries; textures drawn this
   frame are never evicted).
 - `Esc` or mouse back button returns to the grid. Wayland app id: `marquee`.
+- **Folders** (top bar) lists library folders and adds new ones with a built-in
+  folder browser (works on any compositor, no portal needed); "System dialog…"
+  uses zenity/kdialog when installed. The kind (movies / TV / both) is guessed
+  from the folder name. The watcher restarts on the new set and a sync runs.
 - `MARQUEE_SCREENSHOTS=<dir> marquee-gui` saves screenshots of grid/detail pages,
   prints startup time and RSS, then exits (used for visual checks).
 

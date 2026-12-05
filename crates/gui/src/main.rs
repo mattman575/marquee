@@ -4,6 +4,7 @@ mod app;
 mod backend;
 mod browse;
 mod fix;
+mod folders;
 mod images;
 mod mpv;
 mod player;

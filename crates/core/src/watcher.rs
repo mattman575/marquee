@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -48,10 +50,27 @@ pub struct Changes {
 }
 
 /// Result of setting up the watches.
-#[derive(Debug)]
 pub struct Watching {
     pub dirs: usize,
     pub warnings: Vec<String>,
+    /// Stops the watcher (None if nothing could be watched; no threads run then).
+    pub stop: Option<Stopper>,
+}
+
+/// Stops a running watcher: both threads exit and every watch is released.
+pub struct Stopper {
+    flag: Arc<AtomicBool>,
+    watches: Watches,
+    wake: WatchDescriptor,
+}
+
+impl Stopper {
+    pub fn stop(mut self) {
+        self.flag.store(true, Ordering::Release);
+        // Removing a watch queues an IN_IGNORED event, which wakes the
+        // blocked reader so it sees the flag.
+        let _ = self.watches.remove(self.wake);
+    }
 }
 
 /// Start watching `roots` (recursively). `on_change` runs on the debounce thread.
@@ -70,13 +89,26 @@ pub fn spawn(
             tree.warnings.push(format!("not watching {}: not a directory", root.display()));
         }
     }
-    let watching = Watching { dirs: tree.dirs.len(), warnings: std::mem::take(&mut tree.warnings) };
+    let warnings = std::mem::take(&mut tree.warnings);
+    let Some(wake) = tree.dirs.keys().next().cloned() else {
+        return Ok(Watching { dirs: 0, warnings, stop: None });
+    };
+    let flag = Arc::new(AtomicBool::new(false));
+    let watching = Watching {
+        dirs: tree.dirs.len(),
+        warnings,
+        stop: Some(Stopper { flag: Arc::clone(&flag), watches: inotify.watches(), wake }),
+    };
 
     let (tx, rx) = mpsc::channel::<Changes>();
     thread::Builder::new().name("marquee-inotify".into()).spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let changes = match inotify.read_events_blocking(&mut buf) {
+            let read = inotify.read_events_blocking(&mut buf);
+            if flag.load(Ordering::Acquire) {
+                return; // drops the inotify fd (all watches) and the sender
+            }
+            let changes = match read {
                 Ok(events) => tree.handle(events),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return,
@@ -259,5 +291,21 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
         assert!(wait_for(&seen, 3), "deleting a watched folder is a change");
+    }
+
+    #[test]
+    fn stops() {
+        let root = tempdir("stop");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let w = spawn(vec![root.clone()], false, Duration::from_millis(100), move |c| s.lock().unwrap().push(c)).unwrap();
+        w.stop.expect("watching one folder").stop();
+        thread::sleep(Duration::from_millis(100));
+        std::fs::write(root.join("after.mkv"), "x").unwrap();
+        thread::sleep(Duration::from_millis(400));
+        assert!(seen.lock().unwrap().is_empty(), "no callbacks after stop");
+        let none = spawn(vec![root.join("missing")], false, Duration::from_millis(100), |_| {}).unwrap();
+        assert!(none.stop.is_none() && none.dirs == 0 && !none.warnings.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

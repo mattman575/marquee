@@ -15,6 +15,12 @@ pub enum Step {
     PlayFirstFile,
     /// then stop it again (Back in the embedded player).
     StopPlayback,
+    /// First run (MARQUEE_SCREENSHOTS_FOLDER=<dir>): open the folder browser at <dir>,
+    OpenFolders,
+    /// add it as a library,
+    AddFolder,
+    /// close the dialog and show the scanned library.
+    CloseFolders,
     /// …or let it play to the end (MARQUEE_SCREENSHOTS_WAIT_END=1).
     WaitEnd,
     ShowsGrid,
@@ -51,6 +57,22 @@ impl Shots {
         let dir = PathBuf::from(std::env::var_os("MARQUEE_SCREENSHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
         let play = std::env::var_os("MARQUEE_SCREENSHOTS_PLAY").is_some();
+        if std::env::var_os("MARQUEE_SCREENSHOTS_FOLDER").is_some() {
+            let names = vec!["f0-welcome", "f1-browser", "f2-folders", "f3-library"];
+            let steps: Vec<fn() -> Step> = vec![|| Step::OpenFolders, || Step::AddFolder, || Step::CloseFolders, || Step::Quit];
+            return Some(Shots {
+                dir,
+                step: 0,
+                settled_frames: 0,
+                in_flight: None,
+                started: *crate::START.get_or_init(Instant::now),
+                first_library_frame: None,
+                names,
+                steps,
+                not_before: None,
+                waiting_for_end: false,
+            });
+        }
         // Screenshot names, and the step to take after each one.
         let mut names = vec!["1-movies-grid", "2-movie-detail"];
         let mut steps: Vec<fn() -> Step> = vec![|| Step::OpenFirstMovie];

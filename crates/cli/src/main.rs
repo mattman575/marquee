@@ -19,6 +19,10 @@ USAGE:
     marquee [--config PATH] [--db PATH] <COMMAND>
 
 COMMANDS:
+    folders                    List library folders
+    add <FOLDER> [--kind movies|tv|mixed]
+                               Add a library folder (kind guessed from its name if omitted)
+    remove <FOLDER>            Remove a library folder (its items are hidden; progress is kept)
     scan                       Scan library folders and update the database
     match [--retry-failed]     Fetch TMDB metadata + artwork for unmatched items and new episodes
     sync                       scan, then match
@@ -69,13 +73,8 @@ fn load_config(args: &Args) -> Result<(Config, PathBuf)> {
         Some(p) => p.clone(),
         None => config::default_config_path()?,
     };
-    if !path.exists() {
-        if args.config.is_none() {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(&path, config::EXAMPLE)?;
-            bail!("no config found; wrote an example to {}\nedit the library paths, then run again", path.display());
-        }
-        bail!("config file {} does not exist", path.display());
+    if config::ensure_exists(&path)? {
+        eprintln!("created {}", path.display());
     }
     let mut cfg = Config::load(&path).with_context(|| format!("reading {}", path.display()))?;
     if let Some(db) = &args.db {
@@ -129,7 +128,7 @@ fn run_match(conn: &mut Connection, cfg: &Config, retry_failed: bool) -> Result<
 
 fn run_scan(conn: &mut Connection, cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
     if cfg.libraries.is_empty() {
-        bail!("no [[library]] entries in {}", cfg_path.display());
+        bail!("no library folders yet — add one with `marquee add <FOLDER>` (config: {})", cfg_path.display());
     }
     let t = Instant::now();
     let report = scanner::scan(conn, cfg)?;
@@ -300,6 +299,37 @@ fn run() -> Result<()> {
     let db_path = cfg.db_path()?;
 
     match args.command.as_str() {
+        "folders" => {
+            if cfg.libraries.is_empty() {
+                println!("no library folders — add one with `marquee add <FOLDER>`");
+            }
+            for l in &cfg.libraries {
+                println!("{}  [{}]", l.path.display(), l.kind.as_str());
+            }
+        }
+        "add" => {
+            let folder = positional(&args.rest, &["--kind"]).first().copied().context("add needs a FOLDER")?;
+            let folder = std::fs::canonicalize(folder).with_context(|| folder.to_string())?;
+            let kind = match flag(&args.rest, "--kind") {
+                None => config::LibraryKind::guess(&folder),
+                Some("movies") => config::LibraryKind::Movies,
+                Some("tv") => config::LibraryKind::Tv,
+                Some("mixed") => config::LibraryKind::Mixed,
+                Some(other) => bail!("unknown kind '{other}' (movies, tv or mixed)"),
+            };
+            config::add_library(&cfg_path, &folder, kind)?;
+            println!("added {} [{}] — run `marquee sync` to scan it", folder.display(), kind.as_str());
+        }
+        "remove" => {
+            let folder = positional(&args.rest, &[]).first().copied().context("remove needs a FOLDER")?;
+            let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| PathBuf::from(folder));
+            if !config::remove_library(&cfg_path, &folder)? {
+                bail!("{} is not a library folder (see `marquee folders`)", folder.display());
+            }
+            let conn = db::open(&db_path)?;
+            let hidden = folder.to_str().map_or(Ok(0), |root| queries::hide_library_root(&conn, root))?;
+            println!("removed {} ({hidden} file(s) hidden; re-adding the folder restores them)", folder.display());
+        }
         "paths" => {
             println!("config: {}", cfg_path.display());
             println!("db:     {}", db_path.display());

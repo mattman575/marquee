@@ -19,6 +19,8 @@ use marquee_core::config::PlayerMode;
 use marquee_core::player::PlayRequest;
 use crate::browse::{self, Browse, Filter, Sort};
 use crate::fix::{FixAction, FixDialog};
+use crate::folders::{FolderAction, FoldersDialog};
+use marquee_core::config::Library as LibraryFolder;
 use crate::images::{ImageLoader, Key, TextureCache};
 use crate::shots::{Shots, Step};
 
@@ -131,6 +133,9 @@ pub struct MarqueeApp {
     player_ui: PlayerUi,
     /// The player covers the window (the page underneath stays as it was).
     in_player: bool,
+    /// Configured library folders (None until the backend has loaded the config).
+    libraries: Option<Vec<LibraryFolder>>,
+    folders: Option<FoldersDialog>,
     shots: Option<Shots>,
 }
 
@@ -164,6 +169,8 @@ impl MarqueeApp {
             embedded: None,
             player_ui: PlayerUi::default(),
             in_player: false,
+            libraries: None,
+            folders: None,
             shots: Shots::from_env(),
         }
     }
@@ -209,6 +216,23 @@ impl MarqueeApp {
                     self.reload();
                 }
                 FromBackend::PlayerSetup(setup) => self.player_setup = Some(setup),
+                FromBackend::Libraries(libs) => {
+                    // First run (no folders yet): go straight to choosing one.
+                    if self.libraries.is_none() && libs.is_empty() && self.shots.is_none() {
+                        self.folders = Some(FoldersDialog::new(true));
+                    }
+                    if let Some(d) = &mut self.folders {
+                        d.applied();
+                    }
+                    self.libraries = Some(libs);
+                }
+                FromBackend::FolderError(e) => match &mut self.folders {
+                    Some(d) => {
+                        d.busy = false;
+                        d.error = Some(e);
+                    }
+                    None => self.status = format!("Error: {e}"),
+                },
                 FromBackend::PlayEmbedded(req) => self.play_embedded(ctx, req),
                 FromBackend::Playing(line) => self.playing = Some(line),
                 FromBackend::PlaybackEnded(summary) => {
@@ -396,6 +420,9 @@ impl MarqueeApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(MARGIN - 8.0);
                 let sync = ui.add_enabled(!self.syncing, egui::Button::new("Sync"));
+                if ui.button("Folders").on_hover_text("Choose which folders marquee scans").clicked() {
+                    self.folders = Some(FoldersDialog::new(false));
+                }
                 let tip = format!("Scan folders and fetch metadata for new items\n{}", self.watching);
                 if sync.on_hover_text(tip.trim()).clicked() {
                     self.syncing = true;
@@ -435,6 +462,15 @@ impl eframe::App for MarqueeApp {
         {
             self.fix_action(a);
         }
+        if let Some(dialog) = &mut self.folders
+            && let Some(a) = dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default())
+        {
+            match a {
+                FolderAction::Add(path, kind) => self.backend.send(ToReader::AddLibrary { path, kind }),
+                FolderAction::Remove(path) => self.backend.send(ToReader::RemoveLibrary(path)),
+                FolderAction::Close => self.folders = None,
+            }
+        }
         // Embedded playback ended (EOF, error, or after Back): report and refresh.
         if let Some(Ok(player)) = &self.embedded
             && let Some(summary) = player.take_ended()
@@ -448,7 +484,7 @@ impl eframe::App for MarqueeApp {
         if !self.in_player {
             let typing = ctx.memory(|m| m.focused().is_some());
             let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
-            if self.fix.is_none() && back {
+            if self.fix.is_none() && self.folders.is_none() && back {
                 match self.view {
                     View::Grid => self.browse[self.tab_index()].query.clear(),
                     _ => self.view = View::Grid,
@@ -538,9 +574,24 @@ impl eframe::App for MarqueeApp {
                                 open = Some((self.tab, id));
                             }
                             if total == 0 {
+                                let no_folders = self.libraries.as_ref().is_some_and(Vec::is_empty);
                                 centered(ui, |ui| {
-                                    ui.label(RichText::new("Nothing here yet").size(18.0));
-                                    ui.label(RichText::new("Add library folders to your config, then press Sync.").weak());
+                                    if no_folders {
+                                        ui.label(RichText::new("Welcome to marquee").size(22.0));
+                                        ui.label(RichText::new("Choose the folder your movies and shows are in.").weak());
+                                        ui.add_space(10.0);
+                                        let b = egui::Button::new(RichText::new("Choose media folder…").size(16.0).strong().color(Color32::WHITE))
+                                            .fill(ui.visuals().selection.bg_fill)
+                                            .min_size(vec2(220.0, 38.0));
+                                        if ui.add(b).clicked() {
+                                            self.folders = Some(FoldersDialog::new(true));
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("Nothing here yet").size(18.0));
+                                        ui.label(
+                                            RichText::new("No videos found in your library folders yet — scanning may still be running.").weak(),
+                                        );
+                                    }
                                 });
                             } else if rows.is_empty() {
                                 centered(ui, |ui| {
@@ -598,7 +649,9 @@ impl eframe::App for MarqueeApp {
                 _ => true,
             };
             self.player_ui.pin_controls = true;
-            let ready = self.library.is_some()
+            let folders_ready = self.folders.as_ref().is_none_or(|d| !d.busy);
+            let ready = folders_ready
+                && self.library.is_some()
                 && (art_settled || self.in_player)
                 && view_ready
                 && self.playing.is_none()
@@ -620,6 +673,22 @@ impl eframe::App for MarqueeApp {
                     }
                 }
                 Some(Step::WaitEnd) => {}
+                Some(Step::OpenFolders) => {
+                    let mut d = FoldersDialog::new(true);
+                    if let Some(dir) = std::env::var_os("MARQUEE_SCREENSHOTS_FOLDER") {
+                        d.browse_to(dir.into());
+                    }
+                    self.folders = Some(d);
+                }
+                Some(Step::AddFolder) => {
+                    if let Some(d) = &mut self.folders
+                        && let Some((path, kind)) = d.browsing()
+                    {
+                        d.busy = true;
+                        self.backend.send(ToReader::AddLibrary { path, kind });
+                    }
+                }
+                Some(Step::CloseFolders) => self.folders = None,
                 Some(Step::StopPlayback) => {
                     if self.in_player
                         && let Some(Ok(p)) = &self.embedded
