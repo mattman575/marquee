@@ -44,8 +44,8 @@ new or unmatched items; a background scan diffs disk against the database.
 - [x] **M4** — mpv launch + resume tracking
 - [x] **M5** — file watcher, fix match, search/filter
 - [x] **M6** — embedded libmpv; settings screen; movie details, favorites, playlists
-- [ ] **M7 — Scripting**: Lua plugins (event hooks, metadata providers, parser
-  overrides, CLI commands). Design: [docs/scripting.md](docs/scripting.md).
+- [ ] **M7 — Scripting** _(planned)_: Lua plugins (event hooks, metadata providers,
+  parser overrides, CLI commands). Design proposal: [docs/scripting.md](docs/scripting.md).
 - [ ] Later: plugin-defined sidebar views/filters and theming in the GUI.
 
 ## Install / build
