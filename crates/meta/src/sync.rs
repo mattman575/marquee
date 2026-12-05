@@ -96,26 +96,29 @@ pub async fn refresh_shows(
 }
 
 /// Run a future to completion on a private current-thread runtime
-/// (for callers that aren't async, like the CLI or a GUI worker thread).
+/// (for one-shot callers like the CLI).
 pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(f)
+    runtime().block_on(f)
+}
+
+/// A current-thread runtime for a long-lived worker thread. Keep it for the
+/// thread's lifetime and use it for every call: the HTTP client's pooled
+/// connections belong to the runtime they were opened on.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime")
 }
 
 // ---------------------------------------------------------------- driver
 
-enum Done {
+pub(crate) enum Done {
     Movie(MovieJob, ArtCache, std::result::Result<MovieMeta, TmdbError>),
     Show(ShowJob, ArtCache, std::result::Result<ShowResult, TmdbError>),
 }
 
-struct ShowResult {
-    details: Option<ShowMeta>,
-    seasons: Vec<SeasonMeta>,
-    fetched: Vec<u32>,
+pub(crate) struct ShowResult {
+    pub(crate) details: Option<ShowMeta>,
+    pub(crate) seasons: Vec<SeasonMeta>,
+    pub(crate) fetched: Vec<u32>,
 }
 
 async fn run(
@@ -327,7 +330,7 @@ async fn resolve_movie(tmdb: &Tmdb, job: &MovieJob) -> std::result::Result<u32, 
     Err(TmdbError::NotFound)
 }
 
-fn movie_meta(d: MovieDetails) -> MovieMeta {
+pub(crate) fn movie_meta(d: MovieDetails) -> MovieMeta {
     let genres = d.genres.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ");
     MovieMeta {
         tmdb_id: d.id,
@@ -346,7 +349,7 @@ fn movie_meta(d: MovieDetails) -> MovieMeta {
     }
 }
 
-async fn movie_task(ctx: Arc<Ctx>, job: MovieJob) -> Done {
+pub(crate) async fn movie_task(ctx: Arc<Ctx>, job: MovieJob) -> Done {
     let result = async {
         let id = resolve_movie(&ctx.tmdb, &job).await?;
         Ok(movie_meta(ctx.tmdb.movie(id).await?))
@@ -392,7 +395,7 @@ async fn resolve_show(tmdb: &Tmdb, job: &ShowJob) -> std::result::Result<u32, Tm
     Err(TmdbError::NotFound)
 }
 
-fn show_meta(d: TvDetails) -> ShowMeta {
+pub(crate) fn show_meta(d: TvDetails) -> ShowMeta {
     let genres = d.genres.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ");
     ShowMeta {
         tmdb_id: d.id,
@@ -435,7 +438,7 @@ fn season_meta(d: SeasonDetails, owned: &[u32]) -> SeasonMeta {
     }
 }
 
-async fn show_task(ctx: Arc<Ctx>, job: ShowJob) -> Done {
+pub(crate) async fn show_task(ctx: Arc<Ctx>, job: ShowJob) -> Done {
     let mut art = ArtCache::default();
     let result = async {
         let tmdb_id = resolve_show(&ctx.tmdb, &job).await?;

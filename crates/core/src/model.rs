@@ -23,6 +23,11 @@ pub struct MovieRow {
     pub watched: bool,
     /// 0..1 when partially watched.
     pub progress: Option<f32>,
+    pub original_title: Option<String>,
+    pub genres: Option<String>,
+    pub rating: Option<f64>,
+    /// Newest file's `added_at` (unix seconds).
+    pub added_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +42,13 @@ pub struct ShowRow {
     pub poster_path: Option<String>,
     pub poster_cache: Option<String>,
     pub unwatched_count: i64,
+    /// Episodes with a resume point (started, not finished).
+    pub in_progress_count: i64,
+    pub original_title: Option<String>,
+    pub genres: Option<String>,
+    pub rating: Option<f64>,
+    /// Newest episode file's `added_at` (unix seconds).
+    pub added_at: i64,
 }
 
 #[derive(Debug, Clone)]

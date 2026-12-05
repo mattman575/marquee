@@ -73,6 +73,9 @@ pub struct Config {
     /// Extra mpv arguments, e.g. ["--fs", "--profile=gpu-hq"].
     #[serde(default)]
     pub mpv_args: Vec<String>,
+    /// Watch library folders and sync when files appear/disappear (default true).
+    #[serde(default = "default_true")]
+    pub watch: bool,
     #[serde(default, rename = "library")]
     pub libraries: Vec<Library>,
 }
@@ -88,6 +91,7 @@ impl Default for Config {
             download_stills: true,
             mpv_path: default_mpv(),
             mpv_args: Vec::new(),
+            watch: true,
             libraries: Vec::new(),
         }
     }
@@ -159,5 +163,6 @@ mod tests {
         assert!(cfg.download_stills);
         assert_eq!(cfg.mpv_path, "mpv");
         assert!(cfg.mpv_args.is_empty());
+        assert!(cfg.watch);
     }
 }

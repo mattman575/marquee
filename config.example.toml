@@ -12,6 +12,9 @@ tmdb_api_key = ""
 # mpv_path = "mpv"
 # mpv_args = ["--fs"]
 
+# Watch library folders (inotify) and sync automatically when files change.
+# watch = true
+
 # Follow symlinks while scanning (default: false).
 # follow_symlinks = false
 

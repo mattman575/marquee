@@ -15,6 +15,14 @@ pub enum Step {
     PlayFirstFile,
     ShowsGrid,
     OpenFirstShow,
+    /// M5 steps (MARQUEE_SCREENSHOTS_M5=1): type a search on the movies tab,
+    Search(&'static str),
+    /// open "Fix match" for the first visible movie,
+    OpenFix,
+    /// re-match it to TMDB id 62 (through the backend, like "Use this"),
+    ApplyFix(u32),
+    /// clear the search and wait for the folder watcher's sync.
+    AfterWatch,
     Quit,
 }
 
@@ -27,6 +35,8 @@ pub struct Shots {
     first_library_frame: Option<f64>,
     names: Vec<&'static str>,
     steps: Vec<fn() -> Step>,
+    /// Don't screenshot before this (lets the folder watcher fire).
+    not_before: Option<Instant>,
 }
 
 
@@ -43,7 +53,12 @@ impl Shots {
             steps.push(|| Step::PlayFirstFile);
         }
         names.extend(["3-shows-grid", "4-show-detail"]);
-        steps.extend([(|| Step::ShowsGrid) as fn() -> Step, || Step::OpenFirstShow, || Step::Quit]);
+        steps.extend([(|| Step::ShowsGrid) as fn() -> Step, || Step::OpenFirstShow]);
+        if std::env::var_os("MARQUEE_SCREENSHOTS_M5").is_some() {
+            names.extend(["5-search", "6-fix-dialog", "7-after-fix", "8-after-watch"]);
+            steps.extend([(|| Step::Search("dark")) as fn() -> Step, || Step::OpenFix, || Step::ApplyFix(62), || Step::AfterWatch]);
+        }
+        steps.push(|| Step::Quit);
         Some(Shots {
             dir,
             step: 0,
@@ -53,6 +68,7 @@ impl Shots {
             first_library_frame: None,
             names,
             steps,
+            not_before: None,
         })
     }
 
@@ -76,9 +92,13 @@ impl Shots {
             if matches!(next, Step::Quit) {
                 println!("RSS: {}", rss());
             }
+            if matches!(next, Step::AfterWatch) {
+                self.not_before = Some(Instant::now() + std::time::Duration::from_secs(8));
+            }
             return Some(next);
         }
-        self.settled_frames = if ready { self.settled_frames + 1 } else { 0 };
+        let waited = self.not_before.is_none_or(|t| Instant::now() >= t);
+        self.settled_frames = if ready && waited { self.settled_frames + 1 } else { 0 };
         if self.settled_frames >= 15 {
             let path = self.dir.join(format!("{}.png", self.names[self.step.min(self.names.len() - 1)]));
             let done = Arc::new(AtomicBool::new(false));

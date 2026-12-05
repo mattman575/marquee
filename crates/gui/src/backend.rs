@@ -1,8 +1,11 @@
 //! Everything that touches disk or network, off the UI thread.
 //!
 //! * reader thread: owns one read connection; answers library/detail queries.
-//! * sync thread:   owns its own connection; scan, then TMDB match. WAL lets the
-//!   two run concurrently, so browsing never waits for a sync.
+//! * sync thread:   owns its own connection; scan, then TMDB match, and manual
+//!   match fixes. WAL lets it run alongside the reader, so browsing never waits.
+//! * lookup thread: TMDB searches for the fix-match dialog (no DB).
+//! * watcher:       inotify on the library folders; asks the sync thread to run.
+//! * player thread: one per mpv session.
 //!
 //! Both report back over one channel and wake the UI with `request_repaint`.
 
@@ -21,7 +24,8 @@ use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
 use marquee_core::model::{MovieDetail, MovieRow, ShowDetail, ShowRow};
 use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
-use marquee_meta::{Ctx, Event, Outcome};
+use marquee_core::watcher;
+use marquee_meta::{Ctx, Event, Hit, Outcome};
 
 #[derive(Debug, Default)]
 pub struct Library {
@@ -47,7 +51,23 @@ pub enum FromBackend {
     PlaybackEnded(String),
     /// A watched flag changed. Reload what's on screen.
     WatchChanged,
+    /// Fix-match search results for request `seq`.
+    SearchResults { seq: u64, result: Result<Vec<Hit>, String> },
+    /// A fix-match finished. `result` is the surviving row id (differs from
+    /// `old_id` when merged into an existing entry).
+    Fixed { shows: bool, old_id: i64, title: String, result: Result<i64, String> },
+    /// Folder watcher is running (`dirs` watched).
+    Watching { dirs: usize, warnings: Vec<String> },
     Error(String),
+}
+
+/// Work for the sync thread.
+pub enum SyncJob {
+    /// Scan + match (Sync button, startup).
+    Sync,
+    /// The folder watcher saw `events` relevant changes.
+    Changed(usize),
+    Fix { shows: bool, id: i64, tmdb_id: u32, title: String },
 }
 
 pub enum ToReader {
@@ -56,6 +76,7 @@ pub enum ToReader {
     Show(i64),
     Play { file_id: i64, from_start: bool },
     SetWatched { target: WatchTarget, watched: bool },
+    Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
 }
 
 /// Sender that wakes the UI after every message.
@@ -75,7 +96,7 @@ impl Notify {
 pub struct Backend {
     pub rx: Receiver<FromBackend>,
     reader: Sender<ToReader>,
-    sync: Sender<()>,
+    sync: Sender<SyncJob>,
 }
 
 /// Command-line overrides (`--config`, `--db`).
@@ -91,9 +112,10 @@ impl Backend {
         let (reader_tx, reader_rx) = mpsc::channel();
         let (sync_tx, sync_rx) = mpsc::channel();
         let notify = Notify { tx, ctx };
+        let sync = sync_tx.clone();
         thread::Builder::new()
             .name("marquee-reader".into())
-            .spawn(move || reader_main(notify, reader_rx, sync_rx, overrides))
+            .spawn(move || reader_main(notify, reader_rx, sync, sync_rx, overrides))
             .expect("spawn reader thread");
         Backend { rx, reader: reader_tx, sync: sync_tx }
     }
@@ -102,9 +124,14 @@ impl Backend {
         let _ = self.reader.send(cmd);
     }
 
-    /// Ask for a scan + match. Ignored while one is already running.
+    /// Ask for a scan + match. Requests made while one runs collapse into one.
     pub fn sync(&self) {
-        let _ = self.sync.send(());
+        let _ = self.sync.send(SyncJob::Sync);
+    }
+
+    /// Re-match an item to `tmdb_id` (runs on the sync thread; replies `Fixed`).
+    pub fn fix(&self, shows: bool, id: i64, tmdb_id: u32, title: String) {
+        let _ = self.sync.send(SyncJob::Fix { shows, id, tmdb_id, title });
     }
 }
 
@@ -123,7 +150,13 @@ fn load_config(overrides: &Overrides) -> Result<(Config, PathBuf), (PathBuf, Str
     Ok((cfg, path))
 }
 
-fn reader_main(notify: Notify, commands: Receiver<ToReader>, sync_requests: Receiver<()>, overrides: Overrides) {
+fn reader_main(
+    notify: Notify,
+    commands: Receiver<ToReader>,
+    sync_tx: Sender<SyncJob>,
+    sync_requests: Receiver<SyncJob>,
+    overrides: Overrides,
+) {
     let (cfg, _path) = match load_config(&overrides) {
         Ok(c) => c,
         Err((path, message)) => {
@@ -148,7 +181,16 @@ fn reader_main(notify: Notify, commands: Receiver<ToReader>, sync_requests: Rece
             .name("marquee-sync".into())
             .spawn(move || sync_main(n, c, p, sync_requests))
             .expect("spawn sync thread");
+        if cfg.watch {
+            start_watcher(&notify, &cfg, sync_tx);
+        }
     }
+    let lookup = (cfg.tmdb_api_key.is_some()).then(|| {
+        let (tx, rx) = mpsc::channel();
+        let (n, c) = (notify.clone(), cfg.clone());
+        thread::Builder::new().name("marquee-lookup".into()).spawn(move || lookup_main(n, c, rx)).expect("spawn lookup thread");
+        tx
+    });
 
     let playing = Arc::new(AtomicBool::new(false));
     for cmd in commands {
@@ -180,6 +222,15 @@ fn reader_main(notify: Notify, commands: Receiver<ToReader>, sync_requests: Rece
             ToReader::SetWatched { target, watched } => match watch::set_watched(&conn, &target, watched) {
                 Ok(()) => notify.send(FromBackend::WatchChanged),
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
+            },
+            ToReader::Search { shows, query, year, seq } => match &lookup {
+                Some(tx) => {
+                    let _ = tx.send((shows, query, year, seq));
+                }
+                None => notify.send(FromBackend::SearchResults {
+                    seq,
+                    result: Err("No TMDB API key: set tmdb_api_key in the config to search TMDB.".into()),
+                }),
             },
             ToReader::LoadLibrary => send_library(&notify, &conn),
             ToReader::Movie(id) => match queries::movie_detail(&conn, id) {
@@ -233,24 +284,97 @@ fn send_library(notify: &Notify, conn: &Connection) {
     }
 }
 
-fn sync_main(notify: Notify, cfg: Config, db_path: PathBuf, requests: Receiver<()>) {
+fn start_watcher(notify: &Notify, cfg: &Config, sync: Sender<SyncJob>) {
+    let roots = cfg.libraries.iter().map(|l| l.path.clone()).collect();
+    let n = notify.clone();
+    let result = watcher::spawn(roots, cfg.follow_symlinks, watcher::DEBOUNCE, move |changes| {
+        let events = if changes.overflow { usize::MAX } else { changes.events };
+        if sync.send(SyncJob::Changed(events)).is_ok() {
+            n.ctx.request_repaint();
+        }
+    });
+    match result {
+        Ok(w) => notify.send(FromBackend::Watching { dirs: w.dirs, warnings: w.warnings }),
+        Err(e) => notify.send(FromBackend::Watching { dirs: 0, warnings: vec![format!("folder watcher unavailable: {e}")] }),
+    }
+}
+
+/// Answers fix-match searches; only the newest queued request is run.
+fn lookup_main(notify: Notify, cfg: Config, requests: Receiver<(bool, String, Option<u16>, u64)>) {
+    let rt = marquee_meta::runtime();
+    let ctx = Ctx::from_config(&cfg);
+    while let Ok(mut req) = requests.recv() {
+        while let Ok(newer) = requests.try_recv() {
+            req = newer;
+        }
+        let (shows, query, year, seq) = req;
+        let result = match &ctx {
+            Ok(ctx) => rt.block_on(marquee_meta::search(ctx, shows, &query, year)).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        notify.send(FromBackend::SearchResults { seq, result });
+    }
+}
+
+fn sync_main(notify: Notify, cfg: Config, db_path: PathBuf, requests: Receiver<SyncJob>) {
     let mut conn = match db::open(&db_path) {
         Ok(c) => c,
         Err(e) => return notify.send(FromBackend::Error(e.to_string())),
     };
+    let rt = marquee_meta::runtime();
     let ctx = Ctx::from_config(&cfg).ok(); // no key: scan only
+    let mut jobs = vec![SyncJob::Sync];
     loop {
-        let summary = sync_once(&notify, &cfg, &mut conn, ctx.as_ref());
-        notify.send(FromBackend::SyncDone(summary));
-        // Block until the next request; collapse any that queued up meanwhile.
-        if requests.recv().is_err() {
-            return;
+        // Fixes run first (someone is waiting on them); any number of sync
+        // requests that queued up collapse into one sync.
+        let mut changed = None;
+        let mut sync = false;
+        for job in jobs.drain(..) {
+            match job {
+                SyncJob::Sync => sync = true,
+                SyncJob::Changed(n) => changed = Some(changed.unwrap_or(0usize).saturating_add(n)),
+                SyncJob::Fix { shows, id, tmdb_id, title } => {
+                    let result = match &ctx {
+                        Some(ctx) => {
+                            let fix = async {
+                                if shows {
+                                    marquee_meta::fix_show(&mut conn, ctx, id, tmdb_id).await
+                                } else {
+                                    marquee_meta::fix_movie(&mut conn, ctx, id, tmdb_id).await
+                                }
+                            };
+                            rt.block_on(fix).map_err(|e| e.to_string())
+                        }
+                        None => Err("no TMDB API key".into()),
+                    };
+                    notify.send(FromBackend::Fixed { shows, old_id: id, title, result });
+                }
+            }
         }
-        while requests.try_recv().is_ok() {}
+        if sync || changed.is_some() {
+            if let Some(n) = changed.filter(|_| !sync) {
+                let what = if n == usize::MAX { "Library folders changed".into() } else { format!("{n} change(s) in library folders") };
+                notify.send(FromBackend::Status(format!("{what} — syncing…")));
+            }
+            let summary = sync_once(&notify, &cfg, &mut conn, &rt, ctx.as_ref());
+            notify.send(FromBackend::SyncDone(summary));
+        }
+        // Block until the next request, then take everything that queued up.
+        match requests.recv() {
+            Ok(job) => jobs.push(job),
+            Err(_) => return,
+        }
+        jobs.extend(requests.try_iter());
     }
 }
 
-fn sync_once(notify: &Notify, cfg: &Config, conn: &mut Connection, ctx: Option<&std::sync::Arc<Ctx>>) -> String {
+fn sync_once(
+    notify: &Notify,
+    cfg: &Config,
+    conn: &mut Connection,
+    rt: &marquee_meta::Runtime,
+    ctx: Option<&std::sync::Arc<Ctx>>,
+) -> String {
     let t = Instant::now();
     notify.send(FromBackend::Status("Scanning library…".into()));
     let report = match scanner::scan(conn, cfg) {
@@ -285,7 +409,7 @@ fn sync_once(notify: &Notify, cfg: &Config, conn: &mut Connection, ctx: Option<&
             notify.send(FromBackend::Status(format!("Metadata {done}/{total}: {verb} {title}")));
         }
     };
-    match marquee_meta::block_on(marquee_meta::match_pending(conn, ctx, false, on_event)) {
+    match rt.block_on(marquee_meta::match_pending(conn, ctx, false, on_event)) {
         Ok(s) if s.matched + s.updated + s.not_found + s.errors == 0 && added + missing == 0 => {
             format!("Library up to date ({:.1?})", t.elapsed())
         }

@@ -4,8 +4,11 @@
 //! episodes without metadata) or on an explicit show refresh.
 
 pub mod art;
+pub mod fix;
 pub mod score;
 pub mod sync;
 pub mod tmdb;
 
-pub use sync::{Ctx, Event, Outcome, Summary, block_on, match_pending, refresh_shows};
+pub use fix::{Hit, fix_movie, fix_show, search, tmdb_ref};
+pub use tokio::runtime::Runtime;
+pub use sync::{Ctx, Event, Outcome, Summary, block_on, match_pending, runtime, refresh_shows};

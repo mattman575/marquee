@@ -14,7 +14,7 @@ new/unmatched items; a background scan diffs disk vs DB.
 - [x] M2 — TMDB matching + image cache
 - [x] M3 — egui poster grid + detail view
 - [x] M4 — mpv launch + resume tracking
-- [ ] M5 — file watcher, fix match, search/filter
+- [x] M5 — file watcher, fix match, search/filter
 - [ ] M6 — embedded libmpv
 
 ## Usage
@@ -26,6 +26,9 @@ cargo build --release
 ./target/release/marquee match         # TMDB metadata + artwork for new/unmatched items only
 ./target/release/marquee sync          # scan + match
 ./target/release/marquee play "heat"   # play with mpv, resuming where you left off (--from-start)
+./target/release/marquee watch         # sync, then re-sync whenever library folders change
+./target/release/marquee fix movie "heat"              # list TMDB candidates
+./target/release/marquee fix movie "heat" --tmdb 949   # re-match (also: --search QUERY --year Y)
 ./target/release/marquee refresh       # re-fetch ongoing shows (or: refresh "Title", refresh --all)
 ./target/release/marquee match --retry-failed
 ./target/release/marquee list          # movies + shows (DB only, no disk walk)
@@ -105,3 +108,23 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
   cards show a watched check, a progress bar, or a show's unwatched count.
 - Integration test with the real mpv (headless):
   `cargo test -p marquee-core real_mpv -- --ignored`
+
+## Watching, fixing, finding
+
+- **Watcher**: inotify on every folder under the library roots (new folders are
+  picked up as they appear; excluded folders are skipped). Only video files and
+  folders count, not sidecars or subtitles. Events are collapsed until 3 s of quiet
+  (at most 30 s during a long copy), then the normal incremental sync runs. On by
+  default in the GUI (`watch = false` to disable); `marquee watch` for headless use.
+  inotify can't see changes made by other machines on NFS/SMB mounts — press Sync.
+- **Fix match**: "Fix match…" / "Identify…" on a detail page (or `marquee fix`)
+  searches TMDB by title + year, or takes a `tmdb:ID` / themoviedb.org link. Choosing
+  a result fetches everything first and only then replaces the old match in one
+  transaction, dropping the wrong art and episode titles. The item is marked
+  `manual` and never auto-matched again. If the library already has that TMDB
+  entry, the two are merged (files and watch state move over).
+- **Search / filter**: `/` or Ctrl+F focuses search; Esc clears it. Matches word
+  prefixes of the title, original title and year, ignoring case, punctuation and
+  accents ("leon" finds "Léon"). Filters: unwatched / in progress / watched /
+  unmatched, genre; sort by title, newest, recently added, rating. Everything runs
+  in memory on the loaded rows, so it never touches the DB.

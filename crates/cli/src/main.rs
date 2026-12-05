@@ -22,6 +22,11 @@ COMMANDS:
     scan                       Scan library folders and update the database
     match [--retry-failed]     Fetch TMDB metadata + artwork for unmatched items and new episodes
     sync                       scan, then match
+    watch                      sync, then keep watching the library folders and sync on changes
+    fix <movie|show> <TITLE> [--search QUERY] [--year YEAR] [--tmdb ID]
+                               Correct a wrong/missing match. Without --tmdb, lists TMDB
+                               candidates (searching for TITLE or QUERY); with it, re-matches.
+                               QUERY may also be tmdb:ID or a themoviedb.org URL
     play <PATH|TITLE> [--from-start]
                                Play with mpv, resuming where you left off; tracks progress
     refresh [TITLE] [--all]    Re-fetch matched shows: ongoing ones by default, all with --all,
@@ -153,6 +158,124 @@ fn run_scan(conn: &mut Connection, cfg: &Config, cfg_path: &std::path::Path) -> 
     Ok(())
 }
 
+/// Value of `--name VALUE` in `rest`.
+fn flag<'a>(rest: &'a [String], name: &str) -> Option<&'a str> {
+    rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).map(String::as_str)
+}
+
+/// Positional arguments: everything that isn't a flag or a flag's value.
+fn positional<'a>(rest: &'a [String], valued: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for a in rest {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if valued.contains(&a.as_str()) {
+            skip = true;
+        } else if !a.starts_with("--") {
+            out.push(a.as_str());
+        }
+    }
+    out
+}
+
+fn run_fix(db_path: &std::path::Path, cfg: &Config, rest: &[String]) -> Result<()> {
+    let pos = positional(rest, &["--search", "--year", "--tmdb"]);
+    let shows = match pos.first().copied() {
+        Some("movie") => false,
+        Some("show") => true,
+        _ => bail!("usage: marquee fix <movie|show> <TITLE> [--search QUERY] [--year YEAR] [--tmdb ID]"),
+    };
+    let title = pos.get(1..).map(|t| t.join(" ")).filter(|t| !t.is_empty()).context("fix needs a TITLE")?;
+    let year_arg = flag(rest, "--year").map(|y| y.parse::<u16>().context("--year must be a number")).transpose()?;
+    let tmdb = flag(rest, "--tmdb").map(|t| t.parse::<u32>().context("--tmdb must be a number")).transpose()?;
+
+    let mut conn = db::open(db_path)?;
+    let kind = if shows { "show" } else { "movie" };
+    let items = matching::find_items(&conn, shows, &title)?;
+    let item = match items.as_slice() {
+        [] => bail!("no {kind} in the library matches '{title}'"),
+        [one] => one.clone(),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|i| format!("  {}{}  ({}{})", i.title, year(i.year), i.match_state, i.tmdb_id.map(|t| format!(", tmdb:{t}")).unwrap_or_default()))
+                .collect();
+            bail!("'{title}' matches {} {kind}s — be more specific:\n{}", many.len(), list.join("\n"));
+        }
+    };
+    let ctx = Ctx::from_config(cfg)?;
+    let current = item.tmdb_id.map(|t| format!(" [currently tmdb:{t}, {}]", item.match_state)).unwrap_or_else(|| format!(" [{}]", item.match_state));
+
+    if let Some(tmdb_id) = tmdb {
+        let fix = async {
+            if shows {
+                marquee_meta::fix_show(&mut conn, &ctx, item.id, tmdb_id).await
+            } else {
+                marquee_meta::fix_movie(&mut conn, &ctx, item.id, tmdb_id).await
+            }
+        };
+        let kept = marquee_meta::block_on(fix)?;
+        let now = if shows {
+            queries::show_detail(&conn, kept)?.map(|d| (d.title, d.year))
+        } else {
+            queries::movie_detail(&conn, kept)?.map(|d| (d.title, d.year))
+        };
+        let (t, y) = now.context("re-matched row disappeared")?;
+        let merged = if kept != item.id { " (merged with the existing entry)" } else { "" };
+        println!("✓ {}{}{current} → {t}{} [tmdb:{tmdb_id}, manual]{merged}", item.title, year(item.year), year(y));
+        return Ok(());
+    }
+
+    let query = flag(rest, "--search").map(str::to_owned).unwrap_or_else(|| item.title.clone());
+    let year_q = year_arg.or(if flag(rest, "--search").is_some() { None } else { item.year });
+    let hits = marquee_meta::block_on(marquee_meta::search(&ctx, shows, &query, year_q))?;
+    println!("{}{}{current}", item.title, year(item.year));
+    if hits.is_empty() {
+        println!("no TMDB results for '{query}'{} — try --search with another title", year(year_q));
+        return Ok(());
+    }
+    for h in hits.iter().take(10) {
+        let orig = h.original_title.as_ref().map(|o| format!(" / {o}")).unwrap_or_default();
+        println!("  tmdb:{:<8} {}{}{orig}", h.tmdb_id, h.title, year(h.year));
+        if let Some(o) = &h.overview {
+            let short: String = o.chars().take(110).collect();
+            println!("                 {}{}", short, if o.chars().count() > 110 { "…" } else { "" });
+        }
+    }
+    let quoted = if title.contains(' ') { format!("\"{title}\"") } else { title.clone() };
+    println!("\napply with: marquee fix {kind} {quoted} --tmdb <ID>");
+    Ok(())
+}
+
+fn run_watch(db_path: &std::path::Path, cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
+    let mut conn = db::open(db_path)?;
+    run_scan(&mut conn, cfg, cfg_path)?;
+    let has_key = cfg.tmdb_api_key.is_some();
+    if has_key {
+        run_match(&mut conn, cfg, false)?;
+    }
+    let roots: Vec<PathBuf> = cfg.libraries.iter().map(|l| l.path.clone()).collect();
+    let (c, p) = (cfg.clone(), cfg_path.to_owned());
+    let w = marquee_core::watcher::spawn(roots, cfg.follow_symlinks, marquee_core::watcher::DEBOUNCE, move |ch| {
+        let what = if ch.overflow { "many changes".to_owned() } else { format!("{} change(s)", ch.events) };
+        let first = ch.paths.first().map(|p| format!(", e.g. {}", p.display())).unwrap_or_default();
+        println!("\n— {what}{first}");
+        let result = run_scan(&mut conn, &c, &p).and_then(|()| if has_key { run_match(&mut conn, &c, false) } else { Ok(()) });
+        if let Err(e) = result {
+            eprintln!("error: {e:#}");
+        }
+    })?;
+    for warning in &w.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!("watching {} folder(s) — Ctrl+C to stop", w.dirs);
+    loop {
+        std::thread::park();
+    }
+}
+
 fn year(y: Option<u16>) -> String {
     y.map(|y| format!(" ({y})")).unwrap_or_default()
 }
@@ -196,6 +319,8 @@ fn run() -> Result<()> {
             run_scan(&mut conn, &cfg, &cfg_path)?;
             run_match(&mut conn, &cfg, false)?;
         }
+        "watch" => run_watch(&db_path, &cfg, &cfg_path)?,
+        "fix" => run_fix(&db_path, &cfg, &args.rest)?,
         "play" => {
             let from_start = args.rest.iter().any(|a| a == "--from-start");
             let query = args.rest.iter().find(|a| !a.starts_with("--")).context("play needs a file path or movie title")?;

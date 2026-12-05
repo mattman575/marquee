@@ -6,6 +6,8 @@ pub enum Error {
     Db(rusqlite::Error),
     Config(String),
     Player(String),
+    /// TMDB / network failure.
+    Metadata(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -17,6 +19,7 @@ impl fmt::Display for Error {
             Error::Db(e) => write!(f, "database error: {e}"),
             Error::Config(msg) => write!(f, "config error: {msg}"),
             Error::Player(msg) => write!(f, "playback error: {msg}"),
+            Error::Metadata(msg) => write!(f, "metadata error: {msg}"),
         }
     }
 }
@@ -26,7 +29,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(e) => Some(e),
             Error::Db(e) => Some(e),
-            Error::Config(_) | Error::Player(_) => None,
+            Error::Config(_) | Error::Player(_) | Error::Metadata(_) => None,
         }
     }
 }

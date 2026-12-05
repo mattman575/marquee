@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 directories = "6.0.0"
+inotify = { version = "0.11.5", default-features = false }
 quick-xml = "0.42.0"
 regex-lite = "0.1.9"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

@@ -13,6 +13,8 @@ use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail, Watch
 use marquee_core::player::format_time;
 
 use crate::backend::{Backend, FromBackend, Library, Overrides, ToReader};
+use crate::browse::{self, Browse, Filter, Sort};
+use crate::fix::{FixAction, FixDialog};
 use crate::images::{ImageLoader, Key, TextureCache};
 use crate::shots::{Shots, Step};
 
@@ -40,6 +42,14 @@ enum View {
 enum Action {
     Play { file_id: i64, from_start: bool },
     SetWatched { target: WatchTarget, watched: bool },
+    Fix { shows: bool, id: i64, title: String, year: Option<u16>, current: Option<u32> },
+}
+
+/// Grid rows passing the current search/filter, cached until an input changes.
+struct Visible {
+    key: (Tab, Browse, u64),
+    rows: Vec<usize>,
+    genres: Vec<String>,
 }
 
 /// Corner decoration on a grid card.
@@ -99,6 +109,16 @@ pub struct MarqueeApp {
     syncing: bool,
     /// Live playback line while mpv is open.
     playing: Option<String>,
+    /// Search / filter / sort, per tab.
+    browse: [Browse; 2],
+    visible: Option<Visible>,
+    /// Bumped on every library reload (invalidates `visible`).
+    generation: u64,
+    focus_search: bool,
+    fix: Option<FixDialog>,
+    fix_seq: u64,
+    /// Folder-watcher status for the Sync button's tooltip.
+    watching: String,
     shots: Option<Shots>,
 }
 
@@ -120,6 +140,13 @@ impl MarqueeApp {
             status: String::new(),
             syncing: false,
             playing: None,
+            browse: Default::default(),
+            visible: None,
+            generation: 0,
+            focus_search: false,
+            fix: None,
+            fix_seq: 0,
+            watching: String::new(),
             shots: Shots::from_env(),
         }
     }
@@ -133,6 +160,7 @@ impl MarqueeApp {
                 FromBackend::NoConfig { path, message } => self.no_config = Some((path, message)),
                 FromBackend::Library(lib) => {
                     self.library = Some(lib);
+                    self.generation += 1;
                     self.art.textures.clear_failed(); // a sync may have cached new art
                 }
                 FromBackend::Movie(d) => {
@@ -170,6 +198,38 @@ impl MarqueeApp {
                     self.reload();
                 }
                 FromBackend::WatchChanged => self.reload(),
+                FromBackend::SearchResults { seq, result } => {
+                    if let Some(f) = &mut self.fix {
+                        f.results(seq, result);
+                    }
+                }
+                FromBackend::Fixed { shows, old_id, title, result } => match result {
+                    Ok(new_id) => {
+                        self.fix = None;
+                        self.status = format!("Re-matched as {title}");
+                        let showing_old = match &self.view {
+                            View::Movie { id, .. } => !shows && *id == old_id,
+                            View::Show { id, .. } => shows && *id == old_id,
+                            View::Grid => false,
+                        };
+                        self.art.textures.clear_failed();
+                        if showing_old && new_id != old_id {
+                            if shows { self.open_show(new_id) } else { self.open_movie(new_id) }
+                        }
+                        self.reload();
+                    }
+                    Err(e) => match &mut self.fix {
+                        Some(f) if f.id == old_id => f.failed(format!("Could not re-match: {e}")),
+                        _ => self.status = format!("Fix match failed: {e}"),
+                    },
+                },
+                FromBackend::Watching { dirs, warnings } => {
+                    self.watching = if dirs > 0 { format!("Watching {dirs} folders for changes") } else { String::new() };
+                    if let Some(w) = warnings.first() {
+                        self.status = format!("Warning: {w}");
+                        self.watching = format!("{}\n{}", self.watching, warnings.join("\n")).trim().to_owned();
+                    }
+                }
                 FromBackend::Error(e) => {
                     self.syncing = false;
                     self.status = format!("Error: {e}");
@@ -195,7 +255,44 @@ impl MarqueeApp {
                 self.backend.send(ToReader::Play { file_id, from_start });
             }
             Action::SetWatched { target, watched } => self.backend.send(ToReader::SetWatched { target, watched }),
+            Action::Fix { shows, id, title, year, current } => {
+                self.fix_seq += 1;
+                let (dialog, search) = FixDialog::open(shows, id, &title, year, current, self.fix_seq);
+                self.fix = Some(dialog);
+                self.fix_action(search);
+            }
         }
+    }
+
+    fn fix_action(&mut self, action: FixAction) {
+        match action {
+            FixAction::Search { shows, query, year, seq } => self.backend.send(ToReader::Search { shows, query, year, seq }),
+            FixAction::Apply { shows, id, tmdb_id, title } => self.backend.fix(shows, id, tmdb_id, title),
+            FixAction::Close => self.fix = None,
+        }
+    }
+
+    fn tab_index(&self) -> usize {
+        match self.tab {
+            Tab::Movies => 0,
+            Tab::Shows => 1,
+        }
+    }
+
+    /// Rows of the current tab that pass its search/filter (recomputed only
+    /// when the library, tab or browse settings change).
+    fn refresh_visible(&mut self) {
+        let Some(lib) = &self.library else { return };
+        let b = &self.browse[self.tab_index()];
+        let key = (self.tab, b.clone(), self.generation);
+        if self.visible.as_ref().is_some_and(|v| v.key == key) {
+            return;
+        }
+        let (rows, genres) = match self.tab {
+            Tab::Movies => (browse::select(&lib.movies, b), browse::all_genres(&lib.movies)),
+            Tab::Shows => (browse::select(&lib.shows, b), browse::all_genres(&lib.shows)),
+        };
+        self.visible = Some(Visible { key, rows, genres });
     }
 
     fn open_movie(&mut self, id: i64) {
@@ -218,13 +315,27 @@ impl MarqueeApp {
                     self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
                 ui.selectable_value(&mut self.tab, Tab::Movies, format!("Movies  {movies}"));
                 ui.selectable_value(&mut self.tab, Tab::Shows, format!("Shows  {shows}"));
+                ui.add_space(16.0);
+                let i = self.tab_index();
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.browse[i].query)
+                        .hint_text("Search  ( / )")
+                        .desired_width(220.0),
+                );
+                if std::mem::take(&mut self.focus_search) {
+                    search.request_focus();
+                }
+                if !self.browse[i].query.is_empty() && ui.small_button("x").on_hover_text("Clear search").clicked() {
+                    self.browse[i].query.clear();
+                }
             } else if ui.button("‹  Back").clicked() {
                 self.view = View::Grid;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(MARGIN - 8.0);
                 let sync = ui.add_enabled(!self.syncing, egui::Button::new("Sync"));
-                if sync.on_hover_text("Scan folders and fetch metadata for new items").clicked() {
+                let tip = format!("Scan folders and fetch metadata for new items\n{}", self.watching);
+                if sync.on_hover_text(tip.trim()).clicked() {
                     self.syncing = true;
                     self.status = "Starting sync…".into();
                     self.backend.sync();
@@ -249,10 +360,25 @@ impl eframe::App for MarqueeApp {
         self.art.wants.clear();
         self.handle_messages(&ctx);
 
-        let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
-        if back && !matches!(self.view, View::Grid) {
-            self.view = View::Grid;
+        if let Some(dialog) = &mut self.fix
+            && let Some(a) = dialog.show(&ctx, &mut self.fix_seq)
+        {
+            self.fix_action(a);
         }
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
+        if self.fix.is_none() && back {
+            match self.view {
+                View::Grid => self.browse[self.tab_index()].query.clear(),
+                _ => self.view = View::Grid,
+            }
+        }
+        let find = ui.input(|i| (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash)));
+        if find && self.fix.is_none() {
+            self.view = View::Grid;
+            self.focus_search = true;
+        }
+        self.refresh_visible();
 
         egui::Panel::top("top_bar")
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(0, 10)))
@@ -276,9 +402,19 @@ impl eframe::App for MarqueeApp {
                 let mut action: Option<Action> = None;
                 match &mut self.view {
                     View::Grid => {
+                        let tab_i = match self.tab {
+                            Tab::Movies => 0,
+                            Tab::Shows => 1,
+                        };
+                        let total = if self.tab == Tab::Movies { library.movies.len() } else { library.shows.len() };
+                        let empty: (Vec<usize>, Vec<String>) = Default::default();
+                        let (rows, genres) = self.visible.as_ref().map_or((&empty.0, &empty.1), |v| (&v.rows, &v.genres));
+                        if total > 0 {
+                            filter_bar(ui, &mut self.browse[tab_i], genres, rows.len(), total);
+                        }
                         let clicked = match self.tab {
-                            Tab::Movies => grid(ui, &mut self.art, "movies", library.movies.len(), |i| {
-                                let m = &library.movies[i];
+                            Tab::Movies => grid(ui, &mut self.art, "movies", rows.len(), |i| {
+                                let m = &library.movies[rows[i]];
                                 let badge = match (m.watched, m.progress) {
                                     (_, Some(p)) => Badge::Progress(p),
                                     (true, None) => Badge::Watched,
@@ -292,8 +428,8 @@ impl eframe::App for MarqueeApp {
                                     badge,
                                 }
                             }),
-                            Tab::Shows => grid(ui, &mut self.art, "shows", library.shows.len(), |i| {
-                                let s = &library.shows[i];
+                            Tab::Shows => grid(ui, &mut self.art, "shows", rows.len(), |i| {
+                                let s = &library.shows[rows[i]];
                                 let seasons = if s.season_count == 1 { "1 season".into() } else { format!("{} seasons", s.season_count) };
                                 let sub = match s.year {
                                     Some(y) => format!("{y} · {seasons}"),
@@ -306,12 +442,18 @@ impl eframe::App for MarqueeApp {
                         if let Some(id) = clicked {
                             open = Some((self.tab, id));
                         }
-                        if library.movies.is_empty() && self.tab == Tab::Movies
-                            || library.shows.is_empty() && self.tab == Tab::Shows
-                        {
+                        if total == 0 {
                             centered(ui, |ui| {
                                 ui.label(RichText::new("Nothing here yet").size(18.0));
                                 ui.label(RichText::new("Add library folders to your config, then press Sync.").weak());
+                            });
+                        } else if rows.is_empty() {
+                            centered(ui, |ui| {
+                                ui.label(RichText::new("No matches").size(18.0));
+                                if ui.button("Clear search and filters").clicked() {
+                                    let sort = self.browse[tab_i].sort;
+                                    self.browse[tab_i] = Browse { sort, ..Default::default() };
+                                }
                             });
                         }
                     }
@@ -349,7 +491,8 @@ impl eframe::App for MarqueeApp {
 
         if let Some(shots) = &mut self.shots {
             let view_ready = detail_state(&self.view) != Some(false);
-            let ready = self.library.is_some() && art_settled && view_ready && self.playing.is_none();
+            let fix_ready = self.fix.as_ref().is_none_or(|f| !matches!(f.state, crate::fix::FixState::Searching | crate::fix::FixState::Applying(_)));
+            let ready = self.library.is_some() && art_settled && view_ready && self.playing.is_none() && fix_ready && !self.syncing;
             match shots.frame(&ctx, self.library.is_some(), ready) {
                 Some(Step::OpenFirstMovie) => {
                     if let Some(id) = self.library.as_ref().and_then(|l| l.movies.first()).map(|m| m.id) {
@@ -373,6 +516,30 @@ impl eframe::App for MarqueeApp {
                         self.open_show(id);
                     }
                 }
+                Some(Step::Search(q)) => {
+                    self.view = View::Grid;
+                    self.tab = Tab::Movies;
+                    self.browse[0].query = q.into();
+                }
+                Some(Step::OpenFix) => {
+                    self.refresh_visible();
+                    let first = self.visible.as_ref().and_then(|v| v.rows.first()).copied();
+                    if let Some(m) = first.and_then(|i| self.library.as_ref()?.movies.get(i)) {
+                        let a = Action::Fix { shows: false, id: m.id, title: m.title.clone(), year: m.year, current: m.tmdb_id };
+                        self.act(a);
+                    }
+                }
+                Some(Step::ApplyFix(tmdb_id)) => {
+                    if let Some(f) = &self.fix {
+                        let a = FixAction::Apply { shows: false, id: f.id, tmdb_id, title: format!("tmdb:{tmdb_id}") };
+                        self.fix_action(a);
+                        if let Some(f) = &mut self.fix {
+                            f.state = crate::fix::FixState::Applying(format!("tmdb:{tmdb_id}"));
+                        }
+                    }
+                    self.browse[0].query.clear();
+                }
+                Some(Step::AfterWatch) => {}
                 Some(Step::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 None => {}
             }
@@ -390,6 +557,37 @@ fn detail_state(view: &View) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------- grid
+
+/// Filter / genre / sort controls above the grid.
+fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], shown: usize, total: usize) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(MARGIN);
+        for f in Filter::ALL {
+            ui.selectable_value(&mut b.filter, f, f.label());
+        }
+        ui.add_space(12.0);
+        if !genres.is_empty() {
+            egui::ComboBox::from_id_salt("genre")
+                .selected_text(b.genre.as_deref().unwrap_or("All genres"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut b.genre, None, "All genres");
+                    for g in genres {
+                        ui.selectable_value(&mut b.genre, Some(g.clone()), g);
+                    }
+                });
+        }
+        egui::ComboBox::from_id_salt("sort").selected_text(format!("Sort: {}", b.sort.label())).show_ui(ui, |ui| {
+            for s in Sort::ALL {
+                ui.selectable_value(&mut b.sort, s, s.label());
+            }
+        });
+        if !b.is_default() {
+            ui.label(RichText::new(format!("{shown} of {total}")).weak());
+        }
+    });
+    ui.add_space(2.0);
+}
 
 /// Virtualised poster grid: only visible rows are laid out, so only their
 /// posters are requested. Returns the id of a clicked card.
@@ -668,19 +866,22 @@ fn fmt_size(bytes: i64) -> String {
     if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else { format!("{:.0} MB", b / 1e6) }
 }
 
-fn unmatched_note(ui: &mut egui::Ui, state: &str) {
-    if state == "failed" || state == "unmatched" {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(if state == "failed" {
-                "Not found on TMDB. (Fix match arrives in milestone 5.)"
-            } else {
-                "Metadata not fetched yet — it will be on the next sync."
-            })
-            .italics()
-            .weak(),
-        );
-    }
+/// Match status line plus the "Fix match…" button.
+fn match_note(ui: &mut egui::Ui, state: &str, tmdb_id: Option<u32>, action: &mut Option<Action>, fix: impl FnOnce() -> Action) {
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        let (note, button) = match (state, tmdb_id) {
+            ("failed", _) => ("Not found on TMDB.".to_owned(), "Identify…"),
+            ("unmatched", _) => ("Metadata not fetched yet — it will be on the next sync.".to_owned(), "Identify…"),
+            ("manual", Some(id)) => (format!("tmdb:{id} · matched by hand"), "Fix match…"),
+            (_, Some(id)) => (format!("tmdb:{id}"), "Fix match…"),
+            _ => (String::new(), "Fix match…"),
+        };
+        if ui.button(button).on_hover_text("Search TMDB and pick the right entry").clicked() {
+            *action = Some(fix());
+        }
+        ui.label(RichText::new(note).weak().small());
+    });
 }
 
 fn files_section(ui: &mut egui::Ui, files: &[FileRow], action: &mut Option<Action>) {
@@ -715,8 +916,14 @@ fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail, action: &mut Op
             if let Some(o) = &d.overview {
                 ui.label(RichText::new(o).size(15.0));
             }
-            unmatched_note(ui, &d.match_state);
             files_section(ui, &d.files, action);
+            match_note(ui, &d.match_state, d.tmdb_id, action, || Action::Fix {
+                shows: false,
+                id: d.id,
+                title: d.title.clone(),
+                year: d.year,
+                current: d.tmdb_id,
+            });
         });
     });
 }
@@ -757,7 +964,13 @@ fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usiz
             if let Some(o) = &d.overview {
                 ui.label(RichText::new(o).size(15.0));
             }
-            unmatched_note(ui, &d.match_state);
+            match_note(ui, &d.match_state, d.tmdb_id, action, || Action::Fix {
+                shows: true,
+                id: d.id,
+                title: d.title.clone(),
+                year: d.year,
+                current: d.tmdb_id,
+            });
             if d.seasons.is_empty() {
                 return;
             }

@@ -72,6 +72,8 @@ pub struct MovieHit {
     pub title: String,
     pub original_title: Option<String>,
     pub release_date: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,6 +82,8 @@ pub struct TvHit {
     pub name: String,
     pub original_name: Option<String>,
     pub first_air_date: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

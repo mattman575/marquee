@@ -317,7 +317,8 @@ fn opt_u32(v: Option<i64>) -> Option<u32> {
 pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
     let mut stmt = conn.prepare(
         "SELECT m.id, m.title, m.year, m.tmdb_id, m.match_state, COUNT(f.id), m.poster_path,
-                m.poster_cache, w.position_s, w.duration_s, w.watched
+                m.poster_cache, w.position_s, w.duration_s, w.watched,
+                m.original_title, m.genres, m.rating, MAX(f.added_at)
          FROM movies m JOIN files f ON f.movie_id = m.id AND f.missing = 0
          LEFT JOIN watch_state w ON w.movie_id = m.id
          GROUP BY m.id ORDER BY m.sort_title, m.year",
@@ -334,6 +335,10 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
             poster_cache: r.get(7)?,
             watched: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
             progress: watch_from(r.get(8)?, r.get(9)?, None).and_then(|w| w.progress()),
+            original_title: r.get(11)?,
+            genres: r.get(12)?,
+            rating: r.get(13)?,
+            added_at: r.get(14)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -344,7 +349,9 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
     let mut stmt = conn.prepare(
         "SELECT sh.id, sh.title, sh.year, sh.tmdb_id, sh.match_state,
                 COUNT(DISTINCT se.id), COUNT(DISTINCT e.id), sh.poster_path, sh.poster_cache,
-                COUNT(DISTINCT CASE WHEN COALESCE(w.watched, 0) = 0 THEN e.id END)
+                COUNT(DISTINCT CASE WHEN COALESCE(w.watched, 0) = 0 THEN e.id END),
+                COUNT(DISTINCT CASE WHEN w.watched = 0 AND w.position_s > 0 THEN e.id END),
+                sh.original_title, sh.genres, sh.rating, MAX(f.added_at)
          FROM shows sh
          JOIN seasons se ON se.show_id = sh.id
          JOIN episodes e ON e.season_id = se.id
@@ -365,6 +372,11 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
             poster_path: r.get(7)?,
             poster_cache: r.get(8)?,
             unwatched_count: r.get(9)?,
+            in_progress_count: r.get(10)?,
+            original_title: r.get(11)?,
+            genres: r.get(12)?,
+            rating: r.get(13)?,
+            added_at: r.get(14)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

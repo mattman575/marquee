@@ -2,6 +2,8 @@
 
 mod app;
 mod backend;
+mod browse;
+mod fix;
 mod images;
 mod shots;
 

@@ -146,6 +146,73 @@ pub fn refreshable_shows(conn: &Connection, title_filter: Option<&str>, all: boo
     Ok(jobs)
 }
 
+/// Job for re-matching one movie (manual fix), whatever its current state.
+pub fn movie_job(conn: &Connection, id: i64) -> Result<Option<MovieJob>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path FROM movies WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(MovieJob {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    year: r.get::<_, Option<i64>>(2)?.and_then(|y| u16::try_from(y).ok()),
+                    tmdb_id: r.get::<_, Option<i64>>(3)?.and_then(|t| u32::try_from(t).ok()),
+                    imdb_id: r.get(4)?,
+                    local_poster: r.get(5)?,
+                    local_fanart: r.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Job for re-matching one show: details plus every local season.
+pub fn show_job(conn: &Connection, id: i64) -> Result<Option<ShowJob>> {
+    let job = conn
+        .query_row(&format!("SELECT {SHOW_COLS} FROM shows WHERE id = ?1"), [id], show_job_from_row)
+        .optional()?;
+    let Some(mut job) = job else { return Ok(None) };
+    job.seasons = show_seasons(conn, id, false)?;
+    Ok(Some(job))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemRef {
+    pub id: i64,
+    pub title: String,
+    pub year: Option<u16>,
+    pub tmdb_id: Option<u32>,
+    pub match_state: String,
+}
+
+/// Movies (`shows = false`) or shows whose title matches `query`: exact
+/// (case-insensitive) matches if there are any, else substring matches.
+pub fn find_items(conn: &Connection, shows: bool, query: &str) -> Result<Vec<ItemRef>> {
+    let table = if shows { "shows" } else { "movies" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, title, year, tmdb_id, match_state, title = ?1 COLLATE NOCASE FROM {table}
+         WHERE title LIKE '%' || ?1 || '%' OR original_title LIKE '%' || ?1 || '%'
+         ORDER BY sort_title, year"
+    ))?;
+    let rows: Vec<(ItemRef, bool)> = stmt
+        .query_map([query.trim()], |r| {
+            Ok((
+                ItemRef {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    year: r.get::<_, Option<i64>>(2)?.and_then(|y| u16::try_from(y).ok()),
+                    tmdb_id: r.get::<_, Option<i64>>(3)?.and_then(|t| u32::try_from(t).ok()),
+                    match_state: r.get(4)?,
+                },
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let exact: Vec<ItemRef> = rows.iter().filter(|(_, e)| *e).map(|(i, _)| i.clone()).collect();
+    Ok(if exact.is_empty() { rows.into_iter().map(|(i, _)| i).collect() } else { exact })
+}
+
 // ---------------------------------------------------------------- results
 
 #[derive(Debug, Clone, Default)]
@@ -372,6 +439,56 @@ pub fn apply_show_match(
     Ok(target)
 }
 
+// ---------------------------------------------------------------- manual fixes
+
+/// Replace a movie's match with a user-chosen one. Old TMDB data and art are
+/// dropped first so nothing of the wrong match survives; the row is marked
+/// 'manual'. Merges into another row that already has `m.tmdb_id`.
+/// Returns the surviving row id.
+pub fn rematch_movie(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCache) -> Result<i64> {
+    conn.execute(
+        "UPDATE movies SET tmdb_id = NULL, poster_cache = NULL, fanart_cache = NULL,
+            tagline = NULL, original_title = NULL, match_state = 'manual'
+         WHERE id = ?1",
+        [id],
+    )?;
+    let target = apply_movie_match(conn, id, m, art)?;
+    conn.execute("UPDATE movies SET match_state = 'manual' WHERE id = ?1", [target])?;
+    Ok(target)
+}
+
+/// Show version of `rematch_movie`; season and episode metadata are reset too
+/// (episodes the new show doesn't have end up untitled rather than wrong).
+pub fn rematch_show(
+    conn: &Connection,
+    id: i64,
+    m: &ShowMeta,
+    art: &ArtCache,
+    seasons: &[SeasonMeta],
+    fetched_seasons: &[u32],
+) -> Result<i64> {
+    conn.execute(
+        "UPDATE shows SET tmdb_id = NULL, poster_cache = NULL, fanart_cache = NULL,
+            original_title = NULL, match_state = 'manual'
+         WHERE id = ?1",
+        [id],
+    )?;
+    conn.execute(
+        "UPDATE seasons SET title = NULL, overview = NULL, air_date = NULL, tmdb_poster = NULL,
+            poster_cache = NULL WHERE show_id = ?1",
+        [id],
+    )?;
+    conn.execute(
+        "UPDATE episodes SET title = NULL, overview = NULL, air_date = NULL, runtime_min = NULL,
+            tmdb_still = NULL, still_cache = NULL, fetched_at = NULL
+         WHERE season_id IN (SELECT id FROM seasons WHERE show_id = ?1)",
+        [id],
+    )?;
+    let target = apply_show_match(conn, id, Some(m), art, seasons, fetched_seasons)?;
+    conn.execute("UPDATE shows SET match_state = 'manual' WHERE id = ?1", [target])?;
+    Ok(target)
+}
+
 // ---------------------------------------------------------------- merging
 
 /// Move files and watch state from movie `from` into `into`, then delete `from`.
@@ -486,6 +603,60 @@ mod tests {
         assert_eq!(d.tmdb_id, Some(807));
         assert_eq!(d.files.len(), 2);
         assert!(queries::movie_detail(&conn, 9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_rematch_replaces_wrong_match_and_sticks() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let id = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat".into(), year: Some(1995), ..Default::default() }).unwrap();
+        queries::upsert_file(&conn, "/m/heat.mkv", 1, 1, "/m", Some(id)).unwrap();
+        let wrong = MovieMeta { tmdb_id: 1, title: "Heat (1986)".into(), tagline: Some("x".into()), ..Default::default() };
+        let art = ArtCache { poster: Some("movie/1_poster".into()), fanart: None };
+        apply_movie_match(&conn, id, &wrong, &art).unwrap();
+
+        let right = MovieMeta { tmdb_id: 949, title: "Heat".into(), year: Some(1995), ..Default::default() };
+        assert_eq!(rematch_movie(&conn, id, &right, &ArtCache::default()).unwrap(), id);
+        let d = queries::movie_detail(&conn, id).unwrap().unwrap();
+        assert_eq!((d.tmdb_id, d.match_state.as_str(), d.poster_cache, d.tagline), (Some(949), "manual", None, None));
+        assert!(pending_movies(&conn, true).unwrap().is_empty(), "manual matches are never auto-matched");
+
+        // Fixing another row to the same TMDB id merges into the existing one.
+        let dup = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat 4K".into(), ..Default::default() }).unwrap();
+        queries::upsert_file(&conn, "/m/heat4k.mkv", 1, 1, "/m", Some(dup)).unwrap();
+        assert_eq!(rematch_movie(&conn, dup, &right, &ArtCache::default()).unwrap(), id);
+        assert_eq!(queries::movie_detail(&conn, id).unwrap().unwrap().files.len(), 2);
+
+        let found = find_items(&conn, false, "heat").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].tmdb_id, Some(949));
+        assert!(find_items(&conn, false, "nope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn manual_show_rematch_resets_episodes() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let show = queries::find_or_create_show(&conn, &ShowRecord { title: "Office".into(), ..Default::default() }).unwrap();
+        for ep in [1, 2] {
+            let s = queries::find_or_create_season(&conn, show, 1).unwrap();
+            let e = queries::find_or_create_episode(&conn, s, ep, None).unwrap();
+            let f = queries::upsert_file(&conn, &format!("/tv/{ep}"), 1, 1, "/tv", None).unwrap();
+            queries::set_file_episodes(&conn, f, &[e]).unwrap();
+        }
+        let ep = |n: u32, t: &str| EpisodeMeta { number: n, title: Some(t.into()), ..Default::default() };
+        let uk = ShowMeta { tmdb_id: 2996, title: "The Office".into(), ..Default::default() };
+        let s_uk = SeasonMeta { number: 1, episodes: vec![ep(1, "Downsize"), ep(2, "Work Experience")], ..Default::default() };
+        apply_show_match(&conn, show, Some(&uk), &ArtCache::default(), &[s_uk], &[1]).unwrap();
+
+        let job = show_job(&conn, show).unwrap().unwrap();
+        assert_eq!(job.seasons, vec![(1, vec![1, 2])]);
+        let us = ShowMeta { tmdb_id: 2316, title: "The Office".into(), year: Some(2005), ..Default::default() };
+        let s_us = SeasonMeta { number: 1, episodes: vec![ep(1, "Pilot")], ..Default::default() };
+        rematch_show(&conn, show, &us, &ArtCache::default(), &[s_us], &[1]).unwrap();
+        let d = queries::show_detail(&conn, show).unwrap().unwrap();
+        assert_eq!((d.tmdb_id, d.match_state.as_str()), (Some(2316), "manual"));
+        let titles: Vec<_> = d.seasons[0].episodes.iter().map(|e| e.title.clone()).collect();
+        assert_eq!(titles, vec![Some("Pilot".into()), None]);
+        assert!(pending_shows(&conn, false).unwrap().is_empty());
     }
 
     #[test]
