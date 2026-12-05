@@ -12,7 +12,7 @@ new/unmatched items; a background scan diffs disk vs DB.
 
 - [x] M1 — workspace, config, scanner, filename parser, SQLite schema, CLI
 - [x] M2 — TMDB matching + image cache
-- [ ] M3 — egui poster grid + detail view
+- [x] M3 — egui poster grid + detail view
 - [ ] M4 — mpv launch + resume tracking
 - [ ] M5 — file watcher, fix match, search/filter
 - [ ] M6 — embedded libmpv
@@ -21,6 +21,7 @@ new/unmatched items; a background scan diffs disk vs DB.
 
 ```sh
 cargo build --release
+./target/release/marquee-gui           # the app: shows the DB instantly, syncs in the background
 ./target/release/marquee scan          # first run writes ~/.config/marquee/config.toml
 ./target/release/marquee match         # TMDB metadata + artwork for new/unmatched items only
 ./target/release/marquee sync          # scan + match
@@ -42,6 +43,7 @@ crates/core   sync library: config, db (schema + migrations + queries), parse, s
               scanner, image-cache layout
 crates/meta   TMDB client, match scoring, image download/resize, async orchestration
 crates/cli    `marquee` binary
+crates/gui    `marquee-gui` (eframe/egui, glow renderer)
 ```
 
 ## Scanning rules
@@ -70,3 +72,19 @@ crates/cli    `marquee` binary
   resized once into `~/.cache/marquee/images/{stem}_{width}.webp` (lossy, q82):
   posters 200/400/780, fanart 640/1280, season posters 200/400, stills 300.
   The DB stores the stem, not blobs.
+
+## GUI
+
+- Startup reads only the DB (≈40 ms to first frame with 3,000 movies), then a
+  background sync runs scan → match and refreshes the grid when it's done.
+- The UI thread never touches disk or network: a reader thread (own SQLite
+  connection) answers library/detail queries, a sync thread (second connection,
+  WAL) does scan + TMDB, and a small decode pool loads artwork — all report back
+  over channels and wake the UI with `request_repaint`. Idle = no frames drawn.
+- Poster grid is virtualised (`ScrollArea::show_rows`); only visible cards
+  request art, the request queue is replaced every frame (scrolled-past requests
+  are dropped), and GPU textures live in an LRU (300 entries; textures drawn this
+  frame are never evicted).
+- `Esc` or mouse back button returns to the grid. Wayland app id: `marquee`.
+- `MARQUEE_SCREENSHOTS=<dir> marquee-gui` saves screenshots of grid/detail pages,
+  prints startup time and RSS, then exits (used for visual checks).

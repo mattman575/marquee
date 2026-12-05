@@ -1,0 +1,88 @@
+//! Test/diagnostic mode: `MARQUEE_SCREENSHOTS=<dir> marquee-gui` walks through
+//! grid → first movie → shows grid → first show, saving a PNG of the window at
+//! each step once its artwork has settled, prints startup time and RSS, then quits.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use eframe::egui;
+
+pub enum Step {
+    OpenFirstMovie,
+    ShowsGrid,
+    OpenFirstShow,
+    Quit,
+}
+
+pub struct Shots {
+    dir: PathBuf,
+    step: usize,
+    settled_frames: u32,
+    in_flight: Option<Arc<AtomicBool>>,
+    started: Instant,
+    first_library_frame: Option<f64>,
+}
+
+const NAMES: &[&str] = &["1-movies-grid", "2-movie-detail", "3-shows-grid", "4-show-detail"];
+
+impl Shots {
+    pub fn from_env() -> Option<Self> {
+        let dir = PathBuf::from(std::env::var_os("MARQUEE_SCREENSHOTS")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Shots { dir, step: 0, settled_frames: 0, in_flight: None, started: *crate::START.get_or_init(Instant::now), first_library_frame: None })
+    }
+
+    /// Call at the end of every frame. `ready` = library loaded, current view's data
+    /// loaded and no artwork still being requested.
+    pub fn frame(&mut self, ctx: &egui::Context, library_loaded: bool, ready: bool) -> Option<Step> {
+        ctx.request_repaint();
+        if library_loaded && self.first_library_frame.is_none() {
+            let ms = self.started.elapsed().as_secs_f64() * 1000.0;
+            self.first_library_frame = Some(ms);
+            println!("first frame with library: {ms:.0} ms after process start");
+        }
+        if let Some(done) = &self.in_flight {
+            if !done.load(Ordering::Acquire) {
+                return None;
+            }
+            self.in_flight = None;
+            self.step += 1;
+            self.settled_frames = 0;
+            return Some(match self.step {
+                1 => Step::OpenFirstMovie,
+                2 => Step::ShowsGrid,
+                3 => Step::OpenFirstShow,
+                _ => {
+                    println!("RSS: {}", rss());
+                    Step::Quit
+                }
+            });
+        }
+        self.settled_frames = if ready { self.settled_frames + 1 } else { 0 };
+        if self.settled_frames >= 15 {
+            let path = self.dir.join(format!("{}.png", NAMES[self.step.min(NAMES.len() - 1)]));
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&done);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                let [w, h] = img.resolution();
+                let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                    let _ = buf.save(&path);
+                    println!("saved {}", path.display());
+                }
+                flag.store(true, Ordering::Release);
+            })));
+            self.in_flight = Some(done);
+        }
+        None
+    }
+}
+
+fn rss() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).map(|l| l[6..].trim().to_owned()))
+        .unwrap_or_else(|| "?".into())
+}

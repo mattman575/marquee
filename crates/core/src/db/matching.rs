@@ -481,6 +481,11 @@ mod tests {
         assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM files WHERE movie_id = {a}")), 2);
         assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM watch_state WHERE movie_id = {a}")), 1);
         assert!(pending_movies(&conn, false).unwrap().is_empty());
+
+        let d = queries::movie_detail(&conn, a).unwrap().unwrap();
+        assert_eq!(d.tmdb_id, Some(807));
+        assert_eq!(d.files.len(), 2);
+        assert!(queries::movie_detail(&conn, 9999).unwrap().is_none());
     }
 
     #[test]
@@ -529,6 +534,14 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM episodes WHERE title = 'Pilot'"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM episodes WHERE fetched_at IS NULL"), 0);
         assert!(pending_shows(&conn, false).unwrap().is_empty());
+
+        // Detail view: seasons/episodes grouped, files attached, specials last.
+        let show = count(&conn, "SELECT id FROM shows");
+        let d = queries::show_detail(&conn, show).unwrap().unwrap();
+        assert_eq!(d.seasons.iter().map(|s| s.number).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(d.seasons[0].episodes.len(), 2);
+        assert_eq!(d.seasons[0].episodes[1].files.len(), 2); // two versions of S01E02
+        assert_eq!(d.seasons[0].episodes[0].title.as_deref(), Some("Pilot"));
 
         // A new local episode on a matched show only needs a season fetch.
         let show = count(&conn, "SELECT id FROM shows");

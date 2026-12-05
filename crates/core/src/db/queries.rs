@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
-use crate::model::{EpisodeRow, MovieRow, ShowRow, Stats};
+use crate::model::{
+    EpisodeDetail, EpisodeRow, FileRow, MovieDetail, MovieRow, SeasonDetail, ShowDetail, ShowRow, Stats,
+};
 use crate::parse::clean::{normalize, sort_key};
 
 pub fn now() -> i64 {
@@ -308,7 +310,8 @@ fn opt_u32(v: Option<i64>) -> Option<u32> {
 /// Movies with at least one present file, in sort order.
 pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.title, m.year, m.tmdb_id, m.match_state, COUNT(f.id), m.poster_path
+        "SELECT m.id, m.title, m.year, m.tmdb_id, m.match_state, COUNT(f.id), m.poster_path,
+                m.poster_cache
          FROM movies m JOIN files f ON f.movie_id = m.id AND f.missing = 0
          GROUP BY m.id ORDER BY m.sort_title, m.year",
     )?;
@@ -321,6 +324,7 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
             match_state: r.get(4)?,
             file_count: r.get(5)?,
             poster_path: r.get(6)?,
+            poster_cache: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -330,7 +334,7 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
 pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
     let mut stmt = conn.prepare(
         "SELECT sh.id, sh.title, sh.year, sh.tmdb_id, sh.match_state,
-                COUNT(DISTINCT se.id), COUNT(DISTINCT e.id), sh.poster_path
+                COUNT(DISTINCT se.id), COUNT(DISTINCT e.id), sh.poster_path, sh.poster_cache
          FROM shows sh
          JOIN seasons se ON se.show_id = sh.id
          JOIN episodes e ON e.season_id = se.id
@@ -348,6 +352,7 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
             season_count: r.get(5)?,
             episode_count: r.get(6)?,
             poster_path: r.get(7)?,
+            poster_cache: r.get(8)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -373,6 +378,119 @@ pub fn list_episodes(conn: &Connection, show_id: i64) -> Result<Vec<EpisodeRow>>
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Everything the detail page shows for one movie (present files only).
+pub fn movie_detail(conn: &Connection, id: i64) -> Result<Option<MovieDetail>> {
+    let detail = conn
+        .query_row(
+            "SELECT id, title, original_title, year, tagline, overview, runtime_min, genres, rating,
+                    release_date, tmdb_id, match_state, poster_cache, fanart_cache
+             FROM movies WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(MovieDetail {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    original_title: r.get(2)?,
+                    year: opt_u16(r.get(3)?),
+                    tagline: r.get(4)?,
+                    overview: r.get(5)?,
+                    runtime_min: opt_u32(r.get(6)?),
+                    genres: r.get(7)?,
+                    rating: r.get(8)?,
+                    release_date: r.get(9)?,
+                    tmdb_id: opt_u32(r.get(10)?),
+                    match_state: r.get(11)?,
+                    poster_cache: r.get(12)?,
+                    fanart_cache: r.get(13)?,
+                    files: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut d) = detail else { return Ok(None) };
+    let mut stmt =
+        conn.prepare("SELECT id, path, size FROM files WHERE movie_id = ?1 AND missing = 0 ORDER BY size DESC")?;
+    d.files = stmt
+        .query_map([id], |r| Ok(FileRow { id: r.get(0)?, path: r.get(1)?, size: r.get(2)? }))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(d))
+}
+
+/// Show with its seasons and the episodes that have present files.
+pub fn show_detail(conn: &Connection, id: i64) -> Result<Option<ShowDetail>> {
+    let detail = conn
+        .query_row(
+            "SELECT id, title, original_title, year, overview, status, genres, rating, first_air_date,
+                    tmdb_id, match_state, poster_cache, fanart_cache
+             FROM shows WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(ShowDetail {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    original_title: r.get(2)?,
+                    year: opt_u16(r.get(3)?),
+                    overview: r.get(4)?,
+                    status: r.get(5)?,
+                    genres: r.get(6)?,
+                    rating: r.get(7)?,
+                    first_air_date: r.get(8)?,
+                    tmdb_id: opt_u32(r.get(9)?),
+                    match_state: r.get(10)?,
+                    poster_cache: r.get(11)?,
+                    fanart_cache: r.get(12)?,
+                    seasons: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut d) = detail else { return Ok(None) };
+
+    // One pass over (season, episode, file) rows, grouped in order.
+    let mut stmt = conn.prepare(
+        "SELECT se.season_number, se.title, se.overview, se.poster_cache,
+                e.id, e.episode_number, e.title, e.overview, e.air_date, e.runtime_min, e.still_cache,
+                f.id, f.path, f.size
+         FROM seasons se
+         JOIN episodes e ON e.season_id = se.id
+         JOIN file_episodes fe ON fe.episode_id = e.id
+         JOIN files f ON f.id = fe.file_id AND f.missing = 0
+         WHERE se.show_id = ?1
+         ORDER BY se.season_number, e.episode_number, f.size DESC",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(r) = rows.next()? {
+        let season: u32 = r.get(0)?;
+        if d.seasons.last().is_none_or(|s| s.number != season) {
+            d.seasons.push(SeasonDetail {
+                number: season,
+                title: r.get(1)?,
+                overview: r.get(2)?,
+                poster_cache: r.get(3)?,
+                episodes: Vec::new(),
+            });
+        }
+        let eps = &mut d.seasons.last_mut().unwrap().episodes;
+        let ep_id: i64 = r.get(4)?;
+        if eps.last().is_none_or(|e| e.id != ep_id) {
+            eps.push(EpisodeDetail {
+                id: ep_id,
+                number: r.get(5)?,
+                title: r.get(6)?,
+                overview: r.get(7)?,
+                air_date: r.get(8)?,
+                runtime_min: opt_u32(r.get(9)?),
+                still_cache: r.get(10)?,
+                files: Vec::new(),
+            });
+        }
+        eps.last_mut().unwrap().files.push(FileRow { id: r.get(11)?, path: r.get(12)?, size: r.get(13)? });
+    }
+    // Specials last, like most players.
+    d.seasons.sort_by_key(|s| (s.number == 0, s.number));
+    Ok(Some(d))
 }
 
 /// Present files the parser couldn't identify.

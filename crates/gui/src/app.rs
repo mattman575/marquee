@@ -1,0 +1,648 @@
+//! The UI: a poster grid per tab and a detail page. Pure presentation — every
+//! byte of data arrives from `backend` or `images` over channels.
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Key as KeyCode, Layout, Mesh, PointerButton, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, UiBuilder, Vec2, pos2, vec2,
+};
+use marquee_core::images::{FANART_WIDTHS, POSTER_WIDTHS, STILL_WIDTHS, best_width};
+use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail};
+
+use crate::backend::{Backend, FromBackend, Library, Overrides, ToReader};
+use crate::images::{ImageLoader, Key, TextureCache};
+use crate::shots::{Shots, Step};
+
+const CARD_MIN_W: f32 = 150.0;
+const GAP: f32 = 18.0;
+const CARD_TEXT_H: f32 = 40.0;
+const RADIUS: u8 = 6;
+const MARGIN: f32 = 28.0;
+/// ~240 KB of GPU memory per 200px poster; 300 covers several screens of grid.
+const TEXTURE_CAPACITY: usize = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Movies,
+    Shows,
+}
+
+enum View {
+    Grid,
+    Movie { id: i64, detail: Loading<MovieDetail> },
+    Show { id: i64, detail: Loading<ShowDetail>, season: usize },
+}
+
+enum Loading<T> {
+    Pending,
+    Missing,
+    Ready(Box<T>),
+}
+
+/// Artwork lookups for one frame: cache hits are returned, misses are collected
+/// and handed to the loader at the end of the frame.
+struct Art {
+    textures: TextureCache,
+    wants: Vec<Key>,
+    pixels_per_point: f32,
+}
+
+impl Art {
+    fn get(&mut self, stem: Option<&str>, widths: &[u32], points: f32) -> Option<TextureHandle> {
+        let stem = stem?;
+        let key: Key = (stem.to_owned(), best_width(widths, (points * self.pixels_per_point) as u32));
+        if let Some(t) = self.textures.get(&key) {
+            return Some(t);
+        }
+        if !self.textures.is_failed(&key) && !self.wants.contains(&key) {
+            self.wants.push(key);
+        }
+        None
+    }
+}
+
+pub struct MarqueeApp {
+    backend: Backend,
+    loader: ImageLoader,
+    art: Art,
+    library: Option<Library>,
+    no_config: Option<(PathBuf, String)>,
+    tab: Tab,
+    view: View,
+    status: String,
+    syncing: bool,
+    shots: Option<Shots>,
+}
+
+impl MarqueeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, overrides: Overrides) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        ctx.set_visuals(egui::Visuals::dark());
+        // Only computes a path (XDG lookup); no disk access on the UI thread.
+        let images_dir = marquee_core::images::images_dir().unwrap_or_else(|_| PathBuf::from("/nonexistent"));
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+        MarqueeApp {
+            backend: Backend::start(ctx.clone(), overrides),
+            loader: ImageLoader::new(ctx, images_dir, threads),
+            art: Art { textures: TextureCache::new(TEXTURE_CAPACITY), wants: Vec::new(), pixels_per_point: 1.0 },
+            library: None,
+            no_config: None,
+            tab: Tab::Movies,
+            view: View::Grid,
+            status: String::new(),
+            syncing: false,
+            shots: Shots::from_env(),
+        }
+    }
+
+    fn handle_messages(&mut self, ctx: &egui::Context) {
+        for (key, image) in self.loader.drain() {
+            self.art.textures.insert(ctx, key, image);
+        }
+        while let Ok(msg) = self.backend.rx.try_recv() {
+            match msg {
+                FromBackend::NoConfig { path, message } => self.no_config = Some((path, message)),
+                FromBackend::Library(lib) => {
+                    self.library = Some(lib);
+                    self.art.textures.clear_failed(); // a sync may have cached new art
+                }
+                FromBackend::Movie(d) => {
+                    if let View::Movie { id, detail } = &mut self.view
+                        && d.as_ref().is_none_or(|d| d.id == *id)
+                    {
+                        *detail = d.map_or(Loading::Missing, Loading::Ready);
+                    }
+                }
+                FromBackend::Show(d) => {
+                    if let View::Show { id, detail, season } = &mut self.view
+                        && d.as_ref().is_none_or(|d| d.id == *id)
+                    {
+                        if let Some(d) = &d {
+                            *season = (*season).min(d.seasons.len().saturating_sub(1));
+                        }
+                        *detail = d.map_or(Loading::Missing, Loading::Ready);
+                    }
+                }
+                FromBackend::Status(s) => {
+                    self.syncing = true;
+                    self.status = s;
+                }
+                FromBackend::ScanDone => self.backend.send(ToReader::LoadLibrary),
+                FromBackend::SyncDone(summary) => {
+                    self.syncing = false;
+                    self.status = summary;
+                    self.backend.send(ToReader::LoadLibrary);
+                    self.art.textures.clear_failed();
+                    match &self.view {
+                        View::Movie { id, .. } => self.backend.send(ToReader::Movie(*id)),
+                        View::Show { id, .. } => self.backend.send(ToReader::Show(*id)),
+                        View::Grid => {}
+                    }
+                }
+                FromBackend::Error(e) => {
+                    self.syncing = false;
+                    self.status = format!("Error: {e}");
+                }
+            }
+        }
+    }
+
+    fn open_movie(&mut self, id: i64) {
+        self.view = View::Movie { id, detail: Loading::Pending };
+        self.backend.send(ToReader::Movie(id));
+    }
+
+    fn open_show(&mut self, id: i64) {
+        self.view = View::Show { id, detail: Loading::Pending, season: 0 };
+        self.backend.send(ToReader::Show(id));
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(MARGIN - 8.0);
+            if matches!(self.view, View::Grid) {
+                ui.label(RichText::new("marquee").size(18.0).strong());
+                ui.add_space(16.0);
+                let (movies, shows) =
+                    self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
+                ui.selectable_value(&mut self.tab, Tab::Movies, format!("Movies  {movies}"));
+                ui.selectable_value(&mut self.tab, Tab::Shows, format!("Shows  {shows}"));
+            } else if ui.button("‹  Back").clicked() {
+                self.view = View::Grid;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(MARGIN - 8.0);
+                let sync = ui.add_enabled(!self.syncing, egui::Button::new("Sync"));
+                if sync.on_hover_text("Scan folders and fetch metadata for new items").clicked() {
+                    self.syncing = true;
+                    self.status = "Starting sync…".into();
+                    self.backend.sync();
+                }
+                if self.syncing {
+                    ui.spinner();
+                }
+                ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate());
+            });
+        });
+    }
+}
+
+impl eframe::App for MarqueeApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.art.textures.begin_frame();
+        self.art.pixels_per_point = ctx.pixels_per_point();
+        self.art.wants.clear();
+        self.handle_messages(&ctx);
+
+        let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
+        if back && !matches!(self.view, View::Grid) {
+            self.view = View::Grid;
+        }
+
+        egui::Panel::top("top_bar")
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(0, 10)))
+            .show(ui, |ui| self.top_bar(ui));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0))
+            .show(ui, |ui| {
+                if let Some((path, message)) = &self.no_config {
+                    welcome(ui, path, message);
+                    return;
+                }
+                let Some(library) = &self.library else {
+                    centered(ui, |ui| {
+                        ui.spinner();
+                        ui.label("Loading library…");
+                    });
+                    return;
+                };
+                let mut open: Option<(Tab, i64)> = None;
+                match &mut self.view {
+                    View::Grid => {
+                        let clicked = match self.tab {
+                            Tab::Movies => grid(ui, &mut self.art, "movies", library.movies.len(), |i| {
+                                let m = &library.movies[i];
+                                let sub = m.year.map(|y| y.to_string()).unwrap_or_default();
+                                (m.id, m.title.as_str(), sub, m.poster_cache.as_deref())
+                            }),
+                            Tab::Shows => grid(ui, &mut self.art, "shows", library.shows.len(), |i| {
+                                let s = &library.shows[i];
+                                let seasons = if s.season_count == 1 { "1 season".into() } else { format!("{} seasons", s.season_count) };
+                                let sub = match s.year {
+                                    Some(y) => format!("{y} · {seasons}"),
+                                    None => seasons,
+                                };
+                                (s.id, s.title.as_str(), sub, s.poster_cache.as_deref())
+                            }),
+                        };
+                        if let Some(id) = clicked {
+                            open = Some((self.tab, id));
+                        }
+                        if library.movies.is_empty() && self.tab == Tab::Movies
+                            || library.shows.is_empty() && self.tab == Tab::Shows
+                        {
+                            centered(ui, |ui| {
+                                ui.label(RichText::new("Nothing here yet").size(18.0));
+                                ui.label(RichText::new("Add library folders to your config, then press Sync.").weak());
+                            });
+                        }
+                    }
+                    View::Movie { detail, .. } => match detail {
+                        Loading::Ready(d) => movie_page(ui, &mut self.art, d),
+                        Loading::Pending => centered(ui, |ui| {
+                            ui.spinner();
+                        }),
+                        Loading::Missing => centered(ui, |ui| {
+                            ui.label("This item is no longer in the library.");
+                        }),
+                    },
+                    View::Show { detail, season, .. } => match detail {
+                        Loading::Ready(d) => show_page(ui, &mut self.art, d, season),
+                        Loading::Pending => centered(ui, |ui| {
+                            ui.spinner();
+                        }),
+                        Loading::Missing => centered(ui, |ui| {
+                            ui.label("This item is no longer in the library.");
+                        }),
+                    },
+                }
+                match open {
+                    Some((Tab::Movies, id)) => self.open_movie(id),
+                    Some((Tab::Shows, id)) => self.open_show(id),
+                    None => {}
+                }
+            });
+
+        let art_settled = self.art.wants.is_empty();
+        self.loader.request(std::mem::take(&mut self.art.wants));
+
+        if let Some(shots) = &mut self.shots {
+            let view_ready = detail_state(&self.view) != Some(false);
+            let ready = self.library.is_some() && art_settled && view_ready;
+            match shots.frame(&ctx, self.library.is_some(), ready) {
+                Some(Step::OpenFirstMovie) => {
+                    if let Some(id) = self.library.as_ref().and_then(|l| l.movies.first()).map(|m| m.id) {
+                        self.open_movie(id);
+                    }
+                }
+                Some(Step::ShowsGrid) => {
+                    self.view = View::Grid;
+                    self.tab = Tab::Shows;
+                }
+                Some(Step::OpenFirstShow) => {
+                    if let Some(id) = self.library.as_ref().and_then(|l| l.shows.first()).map(|s| s.id) {
+                        self.open_show(id);
+                    }
+                }
+                Some(Step::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                None => {}
+            }
+        }
+    }
+}
+
+/// For detail views: Some(true) once loaded (or missing), Some(false) while pending.
+fn detail_state(view: &View) -> Option<bool> {
+    match view {
+        View::Grid => None,
+        View::Movie { detail, .. } => Some(!matches!(detail, Loading::Pending)),
+        View::Show { detail, .. } => Some(!matches!(detail, Loading::Pending)),
+    }
+}
+
+// ---------------------------------------------------------------- grid
+
+/// Virtualised poster grid: only visible rows are laid out, so only their
+/// posters are requested. Returns the id of a clicked card.
+fn grid<'a>(
+    ui: &mut egui::Ui,
+    art: &mut Art,
+    id_salt: &str,
+    count: usize,
+    item: impl Fn(usize) -> (i64, &'a str, String, Option<&'a str>),
+) -> Option<i64> {
+    if count == 0 {
+        return None;
+    }
+    let width = ui.available_width() - 2.0 * MARGIN;
+    let cols = (((width + GAP) / (CARD_MIN_W + GAP)).floor() as usize).max(1);
+    let card_w = ((width - GAP * (cols - 1) as f32) / cols as f32).floor();
+    let poster_h = (card_w * 1.5).round();
+    let row_h = poster_h + CARD_TEXT_H;
+    let rows = count.div_ceil(cols);
+
+    let mut clicked = None;
+    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+    ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]).show_rows(ui, row_h, rows, |ui, range| {
+        if range.start == 0 {
+            ui.add_space(8.0);
+        }
+        for row in range {
+            ui.horizontal(|ui| {
+                ui.add_space(MARGIN);
+                for col in 0..cols {
+                    let i = row * cols + col;
+                    if i >= count {
+                        break;
+                    }
+                    let (id, title, sub, poster) = item(i);
+                    if card(ui, art, vec2(card_w, poster_h), title, &sub, poster) {
+                        clicked = Some(id);
+                    }
+                }
+            });
+        }
+    });
+    clicked
+}
+
+fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, title: &str, sub: &str, poster: Option<&str>) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(poster_size.x, poster_size.y + CARD_TEXT_H), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let poster_rect = Rect::from_min_size(rect.min, poster_size);
+    match art.get(poster, POSTER_WIDTHS, poster_size.x) {
+        Some(tex) => paint_cover(ui, &tex, poster_rect, Color32::WHITE),
+        None => placeholder(ui, poster_rect, title),
+    }
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            poster_rect,
+            RADIUS,
+            Stroke::new(2.0, ui.visuals().selection.stroke.color),
+            StrokeKind::Outside,
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let text = Rect::from_min_size(pos2(rect.min.x, poster_rect.max.y + 6.0), vec2(poster_size.x, 17.0));
+    ui.put(text, egui::Label::new(RichText::new(title).strong()).truncate().selectable(false));
+    let text2 = text.translate(vec2(0.0, 17.0));
+    ui.put(text2, egui::Label::new(RichText::new(sub).weak().size(12.0)).truncate().selectable(false));
+    resp.clicked()
+}
+
+/// Draw `tex` filling `rect`, cropping (not stretching) to keep its aspect ratio.
+fn paint_cover(ui: &egui::Ui, tex: &TextureHandle, rect: Rect, tint: Color32) {
+    let img = tex.resolution_vec2();
+    let (ia, ra) = (img.x / img.y, rect.width() / rect.height());
+    let uv = if ia > ra {
+        let w = ra / ia;
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = ia / ra;
+        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+    };
+    egui::Image::from_texture(tex).uv(uv).tint(tint).corner_radius(RADIUS).paint_at(ui, rect);
+}
+
+fn placeholder(ui: &egui::Ui, rect: Rect, title: &str) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, RADIUS, ui.visuals().faint_bg_color.gamma_multiply(2.5));
+    let galley = painter.layout(
+        title.to_owned(),
+        FontId::proportional(15.0),
+        ui.visuals().weak_text_color(),
+        rect.width() - 24.0,
+    );
+    let pos = rect.center() - galley.size() / 2.0;
+    painter.galley(pos, galley, Color32::GRAY);
+}
+
+fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() / 3.0);
+            add(ui);
+        });
+    });
+}
+
+fn welcome(ui: &mut egui::Ui, path: &std::path::Path, message: &str) {
+    centered(ui, |ui| {
+        ui.label(RichText::new("Welcome to marquee").size(26.0).strong());
+        ui.add_space(8.0);
+        ui.label(message);
+        ui.add_space(8.0);
+        ui.label(RichText::new(path.display().to_string()).monospace());
+    });
+}
+
+// ---------------------------------------------------------------- detail pages
+
+/// Fanart backdrop, darkened and faded into the page, with the poster and title on top.
+fn hero(ui: &mut egui::Ui, art: &mut Art, fanart: Option<&str>, poster: Option<&str>, title: &str, meta: &str) {
+    let width = ui.available_width();
+    let height = (width * 0.42).clamp(300.0, 460.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let bg = ui.visuals().panel_fill;
+
+    if let Some(tex) = art.get(fanart, FANART_WIDTHS, width) {
+        let img = tex.resolution_vec2();
+        // Cover, anchored to the top third (faces usually sit high in backdrops).
+        let ra = rect.width() / rect.height();
+        let ia = img.x / img.y;
+        let uv = if ia > ra {
+            let w = ra / ia;
+            Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+        } else {
+            let h = ia / ra;
+            Rect::from_min_max(pos2(0.0, (1.0 - h) / 3.0), pos2(1.0, (1.0 - h) / 3.0 + h))
+        };
+        egui::Image::from_texture(&tex).uv(uv).tint(Color32::from_gray(120)).paint_at(ui, rect);
+    }
+    // Fade the bottom 60% into the panel colour.
+    let fade = Rect::from_min_max(pos2(rect.min.x, rect.min.y + rect.height() * 0.4), rect.max);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(fade.left_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade.right_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade.left_bottom(), bg);
+    mesh.colored_vertex(fade.right_bottom(), bg);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    ui.painter().add(mesh);
+
+    let poster_w = 180.0;
+    let poster_rect = Rect::from_min_size(
+        pos2(rect.min.x + MARGIN, rect.max.y - poster_w * 1.5 - 8.0),
+        vec2(poster_w, poster_w * 1.5),
+    );
+    match art.get(poster, POSTER_WIDTHS, poster_w) {
+        Some(tex) => paint_cover(ui, &tex, poster_rect, Color32::WHITE),
+        None => placeholder(ui, poster_rect, title),
+    }
+
+    let text_rect = Rect::from_min_max(
+        pos2(poster_rect.max.x + 28.0, rect.min.y + 24.0),
+        pos2(rect.max.x - MARGIN, rect.max.y - 12.0),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(text_rect).layout(Layout::bottom_up(Align::Min)), |ui| {
+        ui.label(RichText::new(meta).color(Color32::from_gray(200)));
+        ui.add(egui::Label::new(RichText::new(title).size(34.0).strong().color(Color32::WHITE)).wrap());
+    });
+}
+
+fn body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .inner_margin(egui::Margin { left: MARGIN as i8, right: MARGIN as i8, top: 12, bottom: 32 })
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(1000.0));
+            add(ui);
+        });
+}
+
+fn meta_line(parts: &[Option<String>]) -> String {
+    parts.iter().flatten().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ")
+}
+
+fn runtime(min: Option<u32>) -> Option<String> {
+    min.map(|m| if m >= 60 { format!("{}h {:02}m", m / 60, m % 60) } else { format!("{m} min") })
+}
+
+fn rating(r: Option<f64>) -> Option<String> {
+    r.map(|r| format!("{r:.1} / 10"))
+}
+
+fn fmt_size(bytes: i64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else { format!("{:.0} MB", b / 1e6) }
+}
+
+fn unmatched_note(ui: &mut egui::Ui, state: &str) {
+    if state == "failed" || state == "unmatched" {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(if state == "failed" {
+                "Not found on TMDB. (Fix match arrives in milestone 5.)"
+            } else {
+                "Metadata not fetched yet — it will be on the next sync."
+            })
+            .italics()
+            .weak(),
+        );
+    }
+}
+
+fn files_section(ui: &mut egui::Ui, files: &[FileRow]) {
+    ui.add_space(18.0);
+    ui.label(RichText::new(if files.len() == 1 { "File" } else { "Files" }).strong());
+    for f in files {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(fmt_size(f.size)).weak().monospace());
+            ui.add(egui::Label::new(RichText::new(&f.path).monospace().small()).truncate())
+                .on_hover_text(&f.path);
+        });
+    }
+}
+
+fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail) {
+    ScrollArea::vertical().id_salt(("movie", d.id)).auto_shrink([false, false]).show(ui, |ui| {
+        let meta = meta_line(&[d.year.map(|y| y.to_string()), runtime(d.runtime_min), d.genres.clone(), rating(d.rating)]);
+        hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
+        body(ui, |ui| {
+            if let Some(o) = &d.original_title {
+                ui.label(RichText::new(o).weak());
+            }
+            if let Some(t) = &d.tagline {
+                ui.label(RichText::new(t).italics().size(16.0));
+                ui.add_space(6.0);
+            }
+            if let Some(o) = &d.overview {
+                ui.label(RichText::new(o).size(15.0));
+            }
+            unmatched_note(ui, &d.match_state);
+            files_section(ui, &d.files);
+        });
+    });
+}
+
+fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usize) {
+    ScrollArea::vertical().id_salt(("show", d.id)).auto_shrink([false, false]).show(ui, |ui| {
+        let meta = meta_line(&[
+            d.year.map(|y| y.to_string()),
+            d.status.clone(),
+            d.genres.clone(),
+            rating(d.rating),
+        ]);
+        hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
+        body(ui, |ui| {
+            if let Some(o) = &d.original_title {
+                ui.label(RichText::new(o).weak());
+            }
+            if let Some(o) = &d.overview {
+                ui.label(RichText::new(o).size(15.0));
+            }
+            unmatched_note(ui, &d.match_state);
+            if d.seasons.is_empty() {
+                return;
+            }
+
+            ui.add_space(20.0);
+            ui.horizontal_wrapped(|ui| {
+                for (i, s) in d.seasons.iter().enumerate() {
+                    let name = match (&s.title, s.number) {
+                        (_, 0) => "Specials".to_owned(),
+                        (Some(t), _) if !t.is_empty() => t.clone(),
+                        _ => format!("Season {}", s.number),
+                    };
+                    if ui.selectable_label(*season == i, RichText::new(name).size(15.0)).clicked() {
+                        *season = i;
+                    }
+                }
+            });
+            let s = &d.seasons[(*season).min(d.seasons.len() - 1)];
+            if let Some(o) = s.overview.as_deref().filter(|o| !o.is_empty()) {
+                ui.add_space(6.0);
+                ui.label(RichText::new(o).weak());
+            }
+            ui.add_space(12.0);
+            for e in &s.episodes {
+                episode_row(ui, art, e);
+                ui.add_space(10.0);
+            }
+        });
+    });
+}
+
+fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail) {
+    let still = vec2(192.0, 108.0);
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(still, Sense::hover());
+        // Only rows on screen request their still.
+        if ui.is_rect_visible(rect) {
+            match art.get(e.still_cache.as_deref(), STILL_WIDTHS, still.x) {
+                Some(tex) => paint_cover(ui, &tex, rect, Color32::WHITE),
+                None => {
+                    ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), ui.visuals().faint_bg_color.gamma_multiply(2.5));
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("E{:02}", e.number),
+                        FontId::proportional(18.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            let title = e.title.clone().unwrap_or_else(|| format!("Episode {}", e.number));
+            ui.label(RichText::new(format!("{}.  {title}", e.number)).strong().size(15.0));
+            let mut meta = meta_line(&[e.air_date.clone(), runtime(e.runtime_min)]);
+            if e.files.len() > 1 {
+                meta = meta_line(&[Some(meta), Some(format!("{} versions", e.files.len()))]);
+            }
+            if !meta.is_empty() {
+                ui.label(RichText::new(meta).weak().small());
+            }
+            if let Some(o) = &e.overview {
+                ui.add(egui::Label::new(o.as_str()).wrap());
+            }
+        })
+        .response
+        .on_hover_text(e.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\n"));
+    });
+}
