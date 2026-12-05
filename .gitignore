@@ -1,4 +1,21 @@
-/target
+# Build output
+/target/
+
+# Real configuration and data: never commit (ship config.example.toml instead)
+config.toml
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+
+# Caches and local test output
+.cache/
+cache/
+screenshots/
+*.png.tmp
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
