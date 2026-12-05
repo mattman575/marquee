@@ -57,8 +57,7 @@ marquee is Linux-only (it uses inotify and XDG paths) and is built from source.
 | What | Why | Arch / CachyOS | Debian / Ubuntu | Fedora |
 |------|-----|----------------|-----------------|--------|
 | Rust ≥ 1.95 (via [rustup](https://rustup.rs)) | build | `rustup` | `rustup` | `rustup` |
-| C compiler, `pkg-config` | SQLite (bundled) and TLS | `base-devel` | `build-essential pkg-config` | `gcc pkg-config` |
-| OpenSSL headers | HTTPS to TMDB | `openssl` | `libssl-dev` | `openssl-devel` |
+| C compiler, `pkg-config` | bundled SQLite and TLS crypto (rustls; no OpenSSL needed) | `base-devel` | `build-essential pkg-config` | `gcc pkg-config` |
 | mpv (includes `libmpv.so.2`) | playback | `mpv` | `mpv libmpv2` | `mpv mpv-libs` |
 | ffmpeg (`ffprobe`), optional | file quality | `ffmpeg` | `ffmpeg` | `ffmpeg` |
 

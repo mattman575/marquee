@@ -76,7 +76,7 @@ code and no async runtime, so it is easy to test and to reuse.
 
 ### meta
 
-`Tmdb` and `Omdb` clients (reqwest with the system TLS library), a semaphore for
+`Tmdb` and `Omdb` clients (reqwest with rustls — no OpenSSL; certificates come from the system store), a semaphore for
 concurrency, retry with exponential backoff and `Retry-After`. `sync.rs` runs one
 task per item on a current-thread tokio runtime; only the driving task touches the
 `Connection`, and results are written in batches of 50 per transaction. `fix.rs`

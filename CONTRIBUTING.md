@@ -11,7 +11,7 @@ Thanks for helping! The most useful contributions, in rough order:
 ## Building
 
 You need Rust ≥ 1.95 (via [rustup](https://rustup.rs)), a C compiler,
-`pkg-config` and OpenSSL headers. mpv is needed to play anything, ffmpeg
+and `pkg-config` (no OpenSSL needed). mpv is needed to play anything, ffmpeg
 (`ffprobe`) for file quality. See the table in the [README](README.md#install--build).
 
 ```sh
