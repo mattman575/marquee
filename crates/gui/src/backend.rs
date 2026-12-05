@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Instant;
 
 use eframe::egui;
-use marquee_core::config::{self, Config};
+use marquee_core::config::{self, Config, PlayerMode};
 use marquee_core::db::watch::{self, WatchTarget};
 use marquee_core::db::{self, queries};
 use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
@@ -45,7 +45,11 @@ pub enum FromBackend {
     ScanDone,
     /// Sync (scan + match) finished, with a one-line summary.
     SyncDone(String),
-    /// Live playback line ("Playing X — 12:34 / 45:00").
+    /// How the UI should play things (sent once at startup).
+    PlayerSetup(PlayerSetup),
+    /// Play this in the embedded player (falls back to `ToReader::PlayExternal`).
+    PlayEmbedded(PlayRequest),
+    /// Live playback line of the external player ("Playing X — 12:34 / 45:00").
     Playing(String),
     /// mpv exited; watch state was saved. Reload what's on screen.
     PlaybackEnded(String),
@@ -61,6 +65,13 @@ pub enum FromBackend {
     Error(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct PlayerSetup {
+    pub mode: PlayerMode,
+    pub mpv_args: Vec<String>,
+    pub db_path: PathBuf,
+}
+
 /// Work for the sync thread.
 pub enum SyncJob {
     /// Scan + match (Sync button, startup).
@@ -74,7 +85,10 @@ pub enum ToReader {
     LoadLibrary,
     Movie(i64),
     Show(i64),
+    /// Resolve a file (resume point, title) and play it per the config.
     Play { file_id: i64, from_start: bool },
+    /// Spawn external mpv (embedded player unavailable).
+    PlayExternal(PlayRequest),
     SetWatched { target: WatchTarget, watched: bool },
     Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
 }
@@ -175,6 +189,11 @@ fn reader_main(
 
     // Startup: show what the DB has right away, then sync in the background.
     send_library(&notify, &conn);
+    notify.send(FromBackend::PlayerSetup(PlayerSetup {
+        mode: cfg.player,
+        mpv_args: cfg.mpv_args.clone(),
+        db_path: db_path.clone(),
+    }));
     if !cfg.libraries.is_empty() {
         let (n, c, p) = (notify.clone(), cfg.clone(), db_path.clone());
         thread::Builder::new()
@@ -195,30 +214,20 @@ fn reader_main(
     let playing = Arc::new(AtomicBool::new(false));
     for cmd in commands {
         match cmd {
-            ToReader::Play { file_id, from_start } => {
-                if playing.load(Ordering::Acquire) {
-                    notify.send(FromBackend::Playing("Already playing — close mpv first".into()));
-                    continue;
-                }
-                match watch::playable(&conn, file_id) {
-                    Ok(Some(item)) => {
-                        playing.store(true, Ordering::Release);
-                        let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
-                        let req = PlayRequest { source: item.path, title: item.title, target: item.target, start };
-                        let (n, p, db, flag) = (notify.clone(), Player::from_config(&cfg), db_path.clone(), Arc::clone(&playing));
-                        thread::Builder::new()
-                            .name("marquee-player".into())
-                            .spawn(move || {
-                                let summary = play(&n, &p, &db, &req);
-                                flag.store(false, Ordering::Release);
-                                n.send(FromBackend::PlaybackEnded(summary));
-                            })
-                            .expect("spawn player thread");
+            ToReader::Play { file_id, from_start } => match watch::playable(&conn, file_id) {
+                Ok(Some(item)) => {
+                    let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
+                    let req = PlayRequest { source: item.path, title: item.title, target: item.target, start };
+                    if cfg.player == PlayerMode::External {
+                        play_external(&notify, &cfg, &db_path, &playing, req);
+                    } else {
+                        notify.send(FromBackend::PlayEmbedded(req));
                     }
-                    Ok(None) => notify.send(FromBackend::Error("that file is no longer in the library".into())),
-                    Err(e) => notify.send(FromBackend::Error(e.to_string())),
                 }
-            }
+                Ok(None) => notify.send(FromBackend::Error("that file is no longer in the library".into())),
+                Err(e) => notify.send(FromBackend::Error(e.to_string())),
+            },
+            ToReader::PlayExternal(req) => play_external(&notify, &cfg, &db_path, &playing, req),
             ToReader::SetWatched { target, watched } => match watch::set_watched(&conn, &target, watched) {
                 Ok(()) => notify.send(FromBackend::WatchChanged),
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
@@ -243,6 +252,23 @@ fn reader_main(
             },
         }
     }
+}
+
+/// External mpv on its own thread (one at a time).
+fn play_external(notify: &Notify, cfg: &Config, db_path: &std::path::Path, playing: &Arc<AtomicBool>, req: PlayRequest) {
+    if playing.swap(true, Ordering::AcqRel) {
+        notify.send(FromBackend::Playing("Already playing — close mpv first".into()));
+        return;
+    }
+    let (n, p, db, flag) = (notify.clone(), Player::from_config(cfg), db_path.to_owned(), Arc::clone(playing));
+    thread::Builder::new()
+        .name("marquee-player".into())
+        .spawn(move || {
+            let summary = play(&n, &p, &db, &req);
+            flag.store(false, Ordering::Release);
+            n.send(FromBackend::PlaybackEnded(summary));
+        })
+        .expect("spawn player thread");
 }
 
 /// Runs one mpv session on the player thread (own DB connection for the

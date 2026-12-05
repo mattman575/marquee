@@ -15,7 +15,7 @@ new/unmatched items; a background scan diffs disk vs DB.
 - [x] M3 — egui poster grid + detail view
 - [x] M4 — mpv launch + resume tracking
 - [x] M5 — file watcher, fix match, search/filter
-- [ ] M6 — embedded libmpv
+- [x] M6 — embedded libmpv
 
 ## Usage
 
@@ -128,3 +128,25 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
   accents ("leon" finds "Léon"). Filters: unwatched / in progress / watched /
   unmatched, genre; sort by title, newest, recently added, rating. Everything runs
   in memory on the loaded rows, so it never touches the DB.
+
+## Embedded player
+
+- The GUI plays inside its own window through libmpv's OpenGL render API.
+  libmpv is loaded with `dlopen` on the first Play, so startup and memory are
+  unchanged until then and building needs no mpv headers. Without libmpv
+  (`libmpv.so.2`, shipped with mpv), `player = "auto"` falls back to spawning mpv.
+  `player = "external"` always spawns mpv; the CLI always does.
+- mpv renders into an offscreen framebuffer only when it has a new frame, and egui
+  copies that into the window with the controls drawn on top. While paused nothing
+  repaints.
+- Your `~/.config/mpv/mpv.conf` applies (languages, hwdec, profiles); its scripts
+  and OSC don't, and marquee forces the few options it relies on (`vo=libmpv`,
+  `keep-open=no`, `resume-playback=no`, no default key bindings).
+  `mpv_args` apply too, as `--name=value`.
+- Controls: click pauses, double-click toggles fullscreen; Space/K pause,
+  ←/→ ±10 s (Shift ±60 s), ↑/↓ volume, M mute, S next subtitle, F fullscreen,
+  Esc leaves fullscreen and then stops. Audio/subtitle menus list embedded and
+  external tracks. Subtitles move up while the controls are visible.
+- Progress tracking is the same `Tracker` as the external player: saved every
+  10 s, at the end of the file (≥ 90 % or EOF marks watched) and when you stop.
+  Closing the window mid-playback stops and saves first.

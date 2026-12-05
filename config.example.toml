@@ -8,7 +8,11 @@ tmdb_api_key = ""
 # tmdb_concurrency = 8
 # download_stills = true
 
-# mpv binary and extra arguments.
+# GUI playback: "auto" (embedded libmpv if available, else spawn mpv),
+# "embedded", or "external" (always spawn mpv).
+# player = "auto"
+
+# mpv binary (external player) and extra arguments (both players).
 # mpv_path = "mpv"
 # mpv_args = ["--fs"]
 

@@ -47,6 +47,15 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayerMode {
+    #[default]
+    Auto,
+    Embedded,
+    External,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -73,6 +82,10 @@ pub struct Config {
     /// Extra mpv arguments, e.g. ["--fs", "--profile=gpu-hq"].
     #[serde(default)]
     pub mpv_args: Vec<String>,
+    /// GUI playback: "auto" (embedded libmpv if it loads, else external mpv),
+    /// "embedded" or "external".
+    #[serde(default)]
+    pub player: PlayerMode,
     /// Watch library folders and sync when files appear/disappear (default true).
     #[serde(default = "default_true")]
     pub watch: bool,
@@ -92,6 +105,7 @@ impl Default for Config {
             mpv_path: default_mpv(),
             mpv_args: Vec::new(),
             watch: true,
+            player: PlayerMode::Auto,
             libraries: Vec::new(),
         }
     }
@@ -164,5 +178,7 @@ mod tests {
         assert_eq!(cfg.mpv_path, "mpv");
         assert!(cfg.mpv_args.is_empty());
         assert!(cfg.watch);
+        assert_eq!(cfg.player, PlayerMode::Auto);
+        assert_eq!(Config::parse("player = \"external\"").unwrap().player, PlayerMode::External);
     }
 }

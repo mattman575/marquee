@@ -12,7 +12,11 @@ use marquee_core::db::watch::WatchTarget;
 use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail, WatchState};
 use marquee_core::player::format_time;
 
-use crate::backend::{Backend, FromBackend, Library, Overrides, ToReader};
+use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, ToReader};
+use crate::player::{Embedded, GetProcFn};
+use crate::player_ui::{self, PlayerUi};
+use marquee_core::config::PlayerMode;
+use marquee_core::player::PlayRequest;
 use crate::browse::{self, Browse, Filter, Sort};
 use crate::fix::{FixAction, FixDialog};
 use crate::images::{ImageLoader, Key, TextureCache};
@@ -119,6 +123,14 @@ pub struct MarqueeApp {
     fix_seq: u64,
     /// Folder-watcher status for the Sync button's tooltip.
     watching: String,
+    /// GL loader from eframe, for libmpv's renderer.
+    gpa: Option<std::sync::Arc<GetProcFn>>,
+    player_setup: Option<PlayerSetup>,
+    /// Created on the first embedded Play; an error is remembered (no retries).
+    embedded: Option<Result<Embedded, String>>,
+    player_ui: PlayerUi,
+    /// The player covers the window (the page underneath stays as it was).
+    in_player: bool,
     shots: Option<Shots>,
 }
 
@@ -147,6 +159,11 @@ impl MarqueeApp {
             fix: None,
             fix_seq: 0,
             watching: String::new(),
+            gpa: cc.get_proc_address.clone(),
+            player_setup: None,
+            embedded: None,
+            player_ui: PlayerUi::default(),
+            in_player: false,
             shots: Shots::from_env(),
         }
     }
@@ -191,6 +208,8 @@ impl MarqueeApp {
                     self.art.textures.clear_failed();
                     self.reload();
                 }
+                FromBackend::PlayerSetup(setup) => self.player_setup = Some(setup),
+                FromBackend::PlayEmbedded(req) => self.play_embedded(ctx, req),
                 FromBackend::Playing(line) => self.playing = Some(line),
                 FromBackend::PlaybackEnded(summary) => {
                     self.playing = None;
@@ -251,7 +270,10 @@ impl MarqueeApp {
     fn act(&mut self, action: Action) {
         match action {
             Action::Play { file_id, from_start } => {
-                self.playing = Some("Starting mpv…".into());
+                if self.in_player || self.embedded_active() {
+                    return;
+                }
+                self.status = "Starting playback…".into();
                 self.backend.send(ToReader::Play { file_id, from_start });
             }
             Action::SetWatched { target, watched } => self.backend.send(ToReader::SetWatched { target, watched }),
@@ -261,6 +283,46 @@ impl MarqueeApp {
                 self.fix = Some(dialog);
                 self.fix_action(search);
             }
+        }
+    }
+
+    fn embedded_active(&self) -> bool {
+        matches!(&self.embedded, Some(Ok(e)) if e.state().active)
+    }
+
+    /// Open the embedded player (creating it on first use) and load `req`; if
+    /// libmpv can't be used and the config allows it, hand over to external mpv.
+    fn play_embedded(&mut self, ctx: &egui::Context, req: PlayRequest) {
+        let Some(setup) = self.player_setup.clone() else { return };
+        if self.embedded.is_none() {
+            let created = match &self.gpa {
+                Some(gpa) => Embedded::new(ctx, std::sync::Arc::clone(gpa), setup.db_path.clone(), &setup.mpv_args),
+                None => Err("no OpenGL context".into()),
+            };
+            self.embedded = Some(created);
+        }
+        match self.embedded.as_ref().expect("set above") {
+            Ok(player) => {
+                if let Some(w) = player.warnings.first() {
+                    self.status = format!("Warning: {w}");
+                }
+                player.load(req);
+                self.player_ui.reset();
+                self.in_player = true;
+            }
+            Err(e) if setup.mode == PlayerMode::Auto => {
+                self.status = format!("Embedded player unavailable ({e}) — using mpv");
+                self.playing = Some("Starting mpv…".into());
+                self.backend.send(ToReader::PlayExternal(req));
+            }
+            Err(e) => self.status = format!("Embedded player unavailable: {e}"),
+        }
+    }
+
+    fn leave_player(&mut self, ctx: &egui::Context) {
+        self.in_player = false;
+        if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
     }
 
@@ -353,6 +415,14 @@ impl MarqueeApp {
 }
 
 impl eframe::App for MarqueeApp {
+    /// Stop embedded playback (saving progress) and free libmpv's GL renderer
+    /// while the GL context is still current.
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(Ok(player)) = &mut self.embedded {
+            player.shutdown(gl);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.art.textures.begin_frame();
@@ -365,126 +435,152 @@ impl eframe::App for MarqueeApp {
         {
             self.fix_action(a);
         }
-        let typing = ctx.memory(|m| m.focused().is_some());
-        let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
-        if self.fix.is_none() && back {
-            match self.view {
-                View::Grid => self.browse[self.tab_index()].query.clear(),
-                _ => self.view = View::Grid,
+        // Embedded playback ended (EOF, error, or after Back): report and refresh.
+        if let Some(Ok(player)) = &self.embedded
+            && let Some(summary) = player.take_ended()
+        {
+            self.status = summary;
+            if self.in_player {
+                self.leave_player(&ctx);
             }
+            self.reload();
         }
-        let find = ui.input(|i| (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash)));
-        if find && self.fix.is_none() {
-            self.view = View::Grid;
-            self.focus_search = true;
+        if !self.in_player {
+            let typing = ctx.memory(|m| m.focused().is_some());
+            let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
+            if self.fix.is_none() && back {
+                match self.view {
+                    View::Grid => self.browse[self.tab_index()].query.clear(),
+                    _ => self.view = View::Grid,
+                }
+            }
+            let find = ui.input(|i| (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash)));
+            if find && self.fix.is_none() {
+                self.view = View::Grid;
+                self.focus_search = true;
+            }
         }
         self.refresh_visible();
 
-        egui::Panel::top("top_bar")
-            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(0, 10)))
-            .show(ui, |ui| self.top_bar(ui));
+        if self.in_player
+            && let Some(Ok(player)) = &self.embedded
+        {
+            let mut back = false;
+            let ui_state = &mut self.player_ui;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                .show(ui, |ui| back = player_ui::show(ui, player, ui_state));
+            if back {
+                player.stop();
+                self.leave_player(&ctx);
+            }
+        } else {
+            egui::Panel::top("top_bar")
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(0, 10)))
+                .show(ui, |ui| self.top_bar(ui));
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0))
-            .show(ui, |ui| {
-                if let Some((path, message)) = &self.no_config {
-                    welcome(ui, path, message);
-                    return;
-                }
-                let Some(library) = &self.library else {
-                    centered(ui, |ui| {
-                        ui.spinner();
-                        ui.label("Loading library…");
-                    });
-                    return;
-                };
-                let mut open: Option<(Tab, i64)> = None;
-                let mut action: Option<Action> = None;
-                match &mut self.view {
-                    View::Grid => {
-                        let tab_i = match self.tab {
-                            Tab::Movies => 0,
-                            Tab::Shows => 1,
-                        };
-                        let total = if self.tab == Tab::Movies { library.movies.len() } else { library.shows.len() };
-                        let empty: (Vec<usize>, Vec<String>) = Default::default();
-                        let (rows, genres) = self.visible.as_ref().map_or((&empty.0, &empty.1), |v| (&v.rows, &v.genres));
-                        if total > 0 {
-                            filter_bar(ui, &mut self.browse[tab_i], genres, rows.len(), total);
-                        }
-                        let clicked = match self.tab {
-                            Tab::Movies => grid(ui, &mut self.art, "movies", rows.len(), |i| {
-                                let m = &library.movies[rows[i]];
-                                let badge = match (m.watched, m.progress) {
-                                    (_, Some(p)) => Badge::Progress(p),
-                                    (true, None) => Badge::Watched,
-                                    _ => Badge::None,
-                                };
-                                Card {
-                                    id: m.id,
-                                    title: &m.title,
-                                    sub: m.year.map(|y| y.to_string()).unwrap_or_default(),
-                                    poster: m.poster_cache.as_deref(),
-                                    badge,
-                                }
-                            }),
-                            Tab::Shows => grid(ui, &mut self.art, "shows", rows.len(), |i| {
-                                let s = &library.shows[rows[i]];
-                                let seasons = if s.season_count == 1 { "1 season".into() } else { format!("{} seasons", s.season_count) };
-                                let sub = match s.year {
-                                    Some(y) => format!("{y} · {seasons}"),
-                                    None => seasons,
-                                };
-                                let badge = if s.unwatched_count == 0 { Badge::Watched } else { Badge::Unwatched(s.unwatched_count) };
-                                Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge }
-                            }),
-                        };
-                        if let Some(id) = clicked {
-                            open = Some((self.tab, id));
-                        }
-                        if total == 0 {
-                            centered(ui, |ui| {
-                                ui.label(RichText::new("Nothing here yet").size(18.0));
-                                ui.label(RichText::new("Add library folders to your config, then press Sync.").weak());
-                            });
-                        } else if rows.is_empty() {
-                            centered(ui, |ui| {
-                                ui.label(RichText::new("No matches").size(18.0));
-                                if ui.button("Clear search and filters").clicked() {
-                                    let sort = self.browse[tab_i].sort;
-                                    self.browse[tab_i] = Browse { sort, ..Default::default() };
-                                }
-                            });
-                        }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0))
+                .show(ui, |ui| {
+                    if let Some((path, message)) = &self.no_config {
+                        welcome(ui, path, message);
+                        return;
                     }
-                    View::Movie { detail, .. } => match detail {
-                        Loading::Ready(d) => movie_page(ui, &mut self.art, d, &mut action),
-                        Loading::Pending => centered(ui, |ui| {
+                    let Some(library) = &self.library else {
+                        centered(ui, |ui| {
                             ui.spinner();
-                        }),
-                        Loading::Missing => centered(ui, |ui| {
-                            ui.label("This item is no longer in the library.");
-                        }),
-                    },
-                    View::Show { detail, season, .. } => match detail {
-                        Loading::Ready(d) => show_page(ui, &mut self.art, d, season, &mut action),
-                        Loading::Pending => centered(ui, |ui| {
-                            ui.spinner();
-                        }),
-                        Loading::Missing => centered(ui, |ui| {
-                            ui.label("This item is no longer in the library.");
-                        }),
-                    },
-                }
-                match open {
-                    Some((Tab::Movies, id)) => self.open_movie(id),
-                    Some((Tab::Shows, id)) => self.open_show(id),
-                    None => {}
-                }
-                if let Some(a) = action {
-                    self.act(a);
-                }
-            });
+                            ui.label("Loading library…");
+                        });
+                        return;
+                    };
+                    let mut open: Option<(Tab, i64)> = None;
+                    let mut action: Option<Action> = None;
+                    match &mut self.view {
+                        View::Grid => {
+                            let tab_i = match self.tab {
+                                Tab::Movies => 0,
+                                Tab::Shows => 1,
+                            };
+                            let total = if self.tab == Tab::Movies { library.movies.len() } else { library.shows.len() };
+                            let empty: (Vec<usize>, Vec<String>) = Default::default();
+                            let (rows, genres) = self.visible.as_ref().map_or((&empty.0, &empty.1), |v| (&v.rows, &v.genres));
+                            if total > 0 {
+                                filter_bar(ui, &mut self.browse[tab_i], genres, rows.len(), total);
+                            }
+                            let clicked = match self.tab {
+                                Tab::Movies => grid(ui, &mut self.art, "movies", rows.len(), |i| {
+                                    let m = &library.movies[rows[i]];
+                                    let badge = match (m.watched, m.progress) {
+                                        (_, Some(p)) => Badge::Progress(p),
+                                        (true, None) => Badge::Watched,
+                                        _ => Badge::None,
+                                    };
+                                    Card {
+                                        id: m.id,
+                                        title: &m.title,
+                                        sub: m.year.map(|y| y.to_string()).unwrap_or_default(),
+                                        poster: m.poster_cache.as_deref(),
+                                        badge,
+                                    }
+                                }),
+                                Tab::Shows => grid(ui, &mut self.art, "shows", rows.len(), |i| {
+                                    let s = &library.shows[rows[i]];
+                                    let seasons = if s.season_count == 1 { "1 season".into() } else { format!("{} seasons", s.season_count) };
+                                    let sub = match s.year {
+                                        Some(y) => format!("{y} · {seasons}"),
+                                        None => seasons,
+                                    };
+                                    let badge = if s.unwatched_count == 0 { Badge::Watched } else { Badge::Unwatched(s.unwatched_count) };
+                                    Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge }
+                                }),
+                            };
+                            if let Some(id) = clicked {
+                                open = Some((self.tab, id));
+                            }
+                            if total == 0 {
+                                centered(ui, |ui| {
+                                    ui.label(RichText::new("Nothing here yet").size(18.0));
+                                    ui.label(RichText::new("Add library folders to your config, then press Sync.").weak());
+                                });
+                            } else if rows.is_empty() {
+                                centered(ui, |ui| {
+                                    ui.label(RichText::new("No matches").size(18.0));
+                                    if ui.button("Clear search and filters").clicked() {
+                                        let sort = self.browse[tab_i].sort;
+                                        self.browse[tab_i] = Browse { sort, ..Default::default() };
+                                    }
+                                });
+                            }
+                        }
+                        View::Movie { detail, .. } => match detail {
+                            Loading::Ready(d) => movie_page(ui, &mut self.art, d, &mut action),
+                            Loading::Pending => centered(ui, |ui| {
+                                ui.spinner();
+                            }),
+                            Loading::Missing => centered(ui, |ui| {
+                                ui.label("This item is no longer in the library.");
+                            }),
+                        },
+                        View::Show { detail, season, .. } => match detail {
+                            Loading::Ready(d) => show_page(ui, &mut self.art, d, season, &mut action),
+                            Loading::Pending => centered(ui, |ui| {
+                                ui.spinner();
+                            }),
+                            Loading::Missing => centered(ui, |ui| {
+                                ui.label("This item is no longer in the library.");
+                            }),
+                        },
+                    }
+                    match open {
+                        Some((Tab::Movies, id)) => self.open_movie(id),
+                        Some((Tab::Shows, id)) => self.open_show(id),
+                        None => {}
+                    }
+                    if let Some(a) = action {
+                        self.act(a);
+                    }
+                });
+        }
 
         let art_settled = self.art.wants.is_empty();
         self.loader.request(std::mem::take(&mut self.art.wants));
@@ -492,7 +588,23 @@ impl eframe::App for MarqueeApp {
         if let Some(shots) = &mut self.shots {
             let view_ready = detail_state(&self.view) != Some(false);
             let fix_ready = self.fix.as_ref().is_none_or(|f| !matches!(f.state, crate::fix::FixState::Searching | crate::fix::FixState::Applying(_)));
-            let ready = self.library.is_some() && art_settled && view_ready && self.playing.is_none() && fix_ready && !self.syncing;
+            let player_ready = match &self.embedded {
+                Some(Ok(_)) if self.in_player && shots.waiting_for_end => false,
+                Some(Ok(p)) if self.in_player => {
+                    let st = p.state();
+                    st.loaded && st.position.unwrap_or(0.0) >= 2.0
+                }
+                Some(Ok(p)) => !p.state().active,
+                _ => true,
+            };
+            self.player_ui.pin_controls = true;
+            let ready = self.library.is_some()
+                && (art_settled || self.in_player)
+                && view_ready
+                && self.playing.is_none()
+                && fix_ready
+                && !self.syncing
+                && player_ready;
             match shots.frame(&ctx, self.library.is_some(), ready) {
                 Some(Step::OpenFirstMovie) => {
                     if let Some(id) = self.library.as_ref().and_then(|l| l.movies.first()).map(|m| m.id) {
@@ -505,6 +617,15 @@ impl eframe::App for MarqueeApp {
                     {
                         let file_id = f.id;
                         self.act(Action::Play { file_id, from_start: false });
+                    }
+                }
+                Some(Step::WaitEnd) => {}
+                Some(Step::StopPlayback) => {
+                    if self.in_player
+                        && let Some(Ok(p)) = &self.embedded
+                    {
+                        p.stop();
+                        self.leave_player(&ctx);
                     }
                 }
                 Some(Step::ShowsGrid) => {

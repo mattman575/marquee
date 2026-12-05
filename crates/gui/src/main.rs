@@ -5,6 +5,9 @@ mod backend;
 mod browse;
 mod fix;
 mod images;
+mod mpv;
+mod player;
+mod player_ui;
 mod shots;
 
 use std::path::PathBuf;

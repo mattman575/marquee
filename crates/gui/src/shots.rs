@@ -11,8 +11,12 @@ use eframe::egui;
 
 pub enum Step {
     OpenFirstMovie,
-    /// Press Play on the open movie (only with MARQUEE_SCREENSHOTS_PLAY=1).
+    /// Press Play on the open movie (only with MARQUEE_SCREENSHOTS_PLAY=1),
     PlayFirstFile,
+    /// then stop it again (Back in the embedded player).
+    StopPlayback,
+    /// …or let it play to the end (MARQUEE_SCREENSHOTS_WAIT_END=1).
+    WaitEnd,
     ShowsGrid,
     OpenFirstShow,
     /// M5 steps (MARQUEE_SCREENSHOTS_M5=1): type a search on the movies tab,
@@ -37,6 +41,8 @@ pub struct Shots {
     steps: Vec<fn() -> Step>,
     /// Don't screenshot before this (lets the folder watcher fire).
     not_before: Option<Instant>,
+    /// The current step is `WaitEnd`.
+    pub waiting_for_end: bool,
 }
 
 
@@ -48,9 +54,18 @@ impl Shots {
         // Screenshot names, and the step to take after each one.
         let mut names = vec!["1-movies-grid", "2-movie-detail"];
         let mut steps: Vec<fn() -> Step> = vec![|| Step::OpenFirstMovie];
-        if play {
-            names.push("2b-after-playback");
-            steps.push(|| Step::PlayFirstFile);
+        if std::env::var_os("MARQUEE_SCREENSHOTS_WAIT_END").is_some() {
+            names.extend(["2b-playing", "2c-finished"]);
+            steps.extend([(|| Step::PlayFirstFile) as fn() -> Step, || Step::WaitEnd]);
+        } else if std::env::var_os("MARQUEE_SCREENSHOTS_QUIT_PLAYING").is_some() {
+            // Close the window mid-playback: progress must still be saved.
+            names.push("2b-playing");
+            steps.extend([(|| Step::PlayFirstFile) as fn() -> Step, || Step::Quit]);
+        } else if play {
+            // Embedded player: 2b is mid-playback, 2c after stopping.
+            // External mpv: 2b is after it exits, 2c the same page.
+            names.extend(["2b-playing", "2c-after-stop"]);
+            steps.extend([(|| Step::PlayFirstFile) as fn() -> Step, || Step::StopPlayback]);
         }
         names.extend(["3-shows-grid", "4-show-detail"]);
         steps.extend([(|| Step::ShowsGrid) as fn() -> Step, || Step::OpenFirstShow]);
@@ -69,6 +84,7 @@ impl Shots {
             names,
             steps,
             not_before: None,
+            waiting_for_end: false,
         })
     }
 
@@ -92,6 +108,7 @@ impl Shots {
             if matches!(next, Step::Quit) {
                 println!("RSS: {}", rss());
             }
+            self.waiting_for_end = matches!(next, Step::WaitEnd);
             if matches!(next, Step::AfterWatch) {
                 self.not_before = Some(Instant::now() + std::time::Duration::from_secs(8));
             }
