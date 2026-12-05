@@ -12,12 +12,14 @@ use walkdir::WalkDir;
 use crate::Result;
 use crate::config::{Config, Library, LibraryKind};
 use crate::db::queries::{self, MovieRecord, ShowRecord};
-use crate::parse::{self, EpisodeGuess, MovieGuess, Parsed, clean::normalize};
+use crate::parse::{self, EpisodeGuess, MovieGuess, Parsed, clean::normalize, loose_episode_number};
 use crate::sidecar::{Art, DirListing};
 
 pub const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "m4v", "mov", "webm", "ts", "wmv"];
-const EXCLUDED_DIRS: &[&str] =
-    &["sample", "samples", "extras", "featurettes", "trailers", "behind the scenes"];
+const EXCLUDED_DIRS: &[&str] = &[
+    "sample", "samples", "extras", "featurettes", "trailers", "behind the scenes", "deleted scenes",
+    "interviews", "nc", "ncop", "nced", "creditless", "other",
+];
 const BATCH: usize = 500;
 
 #[derive(Debug, Default)]
@@ -33,6 +35,8 @@ pub struct LibraryReport {
     pub restored: usize,
     /// Set if the library was skipped entirely (root not there).
     pub skipped: Option<String>,
+    /// Every file was read again because the parser changed since the last scan.
+    pub reparsed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +69,8 @@ struct Found {
     size: i64,
     mtime: i64,
     is_new: bool,
+    /// False when the file is only being re-parsed.
+    changed: bool,
 }
 
 pub fn scan(conn: &mut Connection, cfg: &Config) -> Result<ScanReport> {
@@ -73,8 +79,12 @@ pub fn scan(conn: &mut Connection, cfg: &Config) -> Result<ScanReport> {
         let lr = scan_library(conn, lib, cfg.follow_symlinks, &mut report.warnings)?;
         report.libraries.push(lr);
     }
-    if report.libraries.iter().any(|l| l.added + l.updated > 0) {
+    let reparsed = report.libraries.iter().any(|l| l.reparsed);
+    if reparsed || report.libraries.iter().any(|l| l.added + l.updated + l.missing > 0) {
         queries::prune_orphans(conn)?;
+    }
+    if reparsed {
+        queries::prune_regrouped(conn)?;
     }
     Ok(report)
 }
@@ -97,6 +107,9 @@ fn scan_library(
         lr.skipped = Some(msg);
         return Ok(lr);
     }
+
+    // The parser got smarter since these files were read: read them all again, once.
+    let reparse = queries::parser_version(conn, &root_str)? != parse::VERSION;
 
     // Everything we know under this root; entries we see get removed, the rest are missing.
     let mut known = queries::known_files(conn, &root_str)?;
@@ -139,13 +152,14 @@ fn scan_library(
         lr.found += 1;
 
         match known.remove(&path_str) {
-            Some(k) if k.size == size && k.mtime == mtime => {
+            Some(k) if k.size == size && k.mtime == mtime && !reparse => {
                 lr.unchanged += 1;
                 if k.missing {
                     restored.push(k.id);
                 }
             }
             prev => todo.push(Found {
+                changed: prev.as_ref().is_none_or(|k| k.size != size || k.mtime != mtime),
                 path: entry.into_path(),
                 path_str,
                 size,
@@ -167,6 +181,8 @@ fn scan_library(
             ingest(&tx, root, &root_str, f, parsed, &mut shows)?;
             if f.is_new {
                 lr.added += 1;
+            } else if !f.changed {
+                lr.unchanged += 1;
             } else {
                 lr.updated += 1;
             }
@@ -176,21 +192,33 @@ fn scan_library(
 
     // Soft-delete what disappeared — unless the walk saw nothing at all, which far
     // more likely means an empty mount point than a deleted library.
-    let gone: Vec<i64> = known.values().filter(|k| !k.missing).map(|k| k.id).collect();
     if lr.found == 0 && !known.is_empty() {
         warnings.push(format!(
             "{}: no video files found; not marking {} known files missing",
             root.display(),
             known.len()
         ));
-    } else if !gone.is_empty() || !restored.is_empty() {
-        let tx = conn.transaction()?;
-        queries::set_missing(&tx, &gone, true)?;
-        queries::set_missing(&tx, &restored, false)?;
-        tx.commit()?;
-        lr.missing = gone.len();
-        lr.restored = restored.len();
+        return Ok(lr);
     }
+    // Still on disk but not walked: it's in a folder that's excluded now (Extras, NC).
+    // Forget it rather than keeping a "missing" row that holds its episodes in place.
+    let (excluded, gone): (Vec<_>, Vec<_>) = known
+        .iter()
+        .filter(|(_, k)| !k.missing)
+        .partition(|(path, _)| Path::new(path.as_str()).is_file());
+    let excluded: Vec<i64> = excluded.into_iter().map(|(_, k)| k.id).collect();
+    let gone: Vec<i64> = gone.into_iter().map(|(_, k)| k.id).collect();
+    let tx = conn.transaction()?;
+    queries::set_missing(&tx, &gone, true)?;
+    queries::set_missing(&tx, &restored, false)?;
+    queries::delete_files(&tx, &excluded)?;
+    if reparse {
+        queries::set_parser_version(&tx, &root_str, parse::VERSION)?;
+    }
+    tx.commit()?;
+    lr.missing = gone.len() + excluded.len();
+    lr.restored = restored.len();
+    lr.reparsed = reparse;
     Ok(lr)
 }
 
@@ -198,6 +226,27 @@ fn scan_library(
 #[derive(Default)]
 struct ShowCache {
     ids: HashMap<String, i64>,
+    /// Season folder -> how much to subtract from absolute episode numbers in it.
+    offsets: HashMap<PathBuf, u32>,
+}
+
+/// "Attack on Titan Season 2/[Group] Attack on Titan - 26.mkv" .. "- 37": the files
+/// count on from the previous season. If the lowest number in the folder clearly
+/// isn't a season start, renumber so it becomes episode 1. A season that's merely
+/// missing its first few episodes (3..7 of a 12-episode season) is left alone.
+fn absolute_offset(season_dir: &Path) -> u32 {
+    let nums: Vec<u32> = WalkDir::new(season_dir)
+        .max_depth(2)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_type().is_dir() || !is_excluded_dir(e.file_name()))
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_type().is_file() && is_video(e.path()) && !is_sample(e.path()))
+        .filter_map(|e| e.path().file_stem().and_then(OsStr::to_str).and_then(loose_episode_number))
+        .collect();
+    match nums.iter().min() {
+        Some(&min) if min > 1 && (min >= 10 || min as usize > nums.len()) => min - 1,
+        _ => 0,
+    }
 }
 
 fn ingest(
@@ -217,6 +266,7 @@ fn ingest(
         Parsed::Episode(guess) => {
             let episode_ids = ingest_episode(conn, root, &f.path, guess, shows)?;
             let file_id = queries::upsert_file(conn, &f.path_str, f.size, f.mtime, root_str, None)?;
+            queries::carry_watch_state(conn, file_id, &episode_ids)?;
             queries::set_file_episodes(conn, file_id, &episode_ids)?;
         }
         Parsed::Unknown => {
@@ -287,6 +337,14 @@ fn ingest_episode(
 
     let season_id = queries::find_or_create_season(conn, show_id, guess.season)?;
 
+    let offset = match (&guess.season_dir, guess.season) {
+        (Some(d), s) if s > 0 => {
+            *shows.offsets.entry(d.clone()).or_insert_with(|| absolute_offset(&root.join(d)))
+        }
+        _ => 0,
+    };
+    let episodes: Vec<u32> = guess.episodes.iter().map(|&n| if n > offset { n - offset } else { n }).collect();
+
     // Episode .nfo title beats the filename title (single-episode files only).
     let mut title = guess.title;
     if guess.episodes.len() == 1 {
@@ -297,8 +355,7 @@ fn ingest_episode(
         }
     }
 
-    guess
-        .episodes
+    episodes
         .iter()
         .map(|&n| queries::find_or_create_episode(conn, season_id, n, title.as_deref()))
         .collect()
@@ -413,6 +470,49 @@ mod tests {
 
         fs::remove_dir_all(&movies).unwrap();
         fs::remove_dir_all(&tv).unwrap();
+    }
+
+    #[test]
+    fn absolute_numbers_and_one_time_regroup() {
+        let root = tempdir("regroup");
+        for n in 26..=37 {
+            touch(&root, &format!("Shows/Attack On Titan/Attack on Titan Season 2/[Anime Time] Attack on Titan - {n}.mkv"));
+        }
+        for n in 3..=7 {
+            touch(&root, &format!("Shows/Partial/Season 1/[Grp] Partial - {n:02}.mkv"));
+        }
+        let config = cfg(vec![(root.clone(), LibraryKind::Mixed)]);
+        let mut conn = crate::db::open_in_memory().unwrap();
+
+        scan(&mut conn, &config).unwrap();
+        let aot = "(SELECT id FROM shows WHERE title = 'Attack On Titan')";
+        assert_eq!(count(&conn, &format!("SELECT MIN(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot} AND s.season_number = 2")), 1);
+        assert_eq!(count(&conn, &format!("SELECT MAX(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot}")), 12);
+        // Merely missing its first episodes: not renumbered.
+        assert_eq!(count(&conn, "SELECT MIN(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id JOIN shows sh ON sh.id = s.show_id WHERE sh.title = 'Partial'"), 3);
+
+        // An older parser had split the season into its own show and the user watched
+        // an episode there: the next scan regroups it and keeps the progress.
+        conn.execute_batch(
+            "INSERT INTO shows (title, norm_title, sort_title, match_state, added_at)
+                 VALUES ('Attack on Titan Season 2', 'x', 'x', 'failed', 0);
+             INSERT INTO seasons (show_id, season_number) VALUES (last_insert_rowid(), 1);
+             INSERT INTO episodes (season_id, episode_number) VALUES (last_insert_rowid(), 26);
+             UPDATE file_episodes SET episode_id = last_insert_rowid()
+                 WHERE file_id = (SELECT id FROM files WHERE path LIKE '%Titan - 26.mkv');
+             INSERT INTO watch_state (episode_id, position_s, watched) VALUES (last_insert_rowid(), 0, 1);
+             DELETE FROM meta;",
+        )
+        .unwrap();
+        let r = scan(&mut conn, &config).unwrap();
+        assert_eq!(r.libraries[0].updated, 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM shows"), 2);
+        assert_eq!(
+            count(&conn, &format!("SELECT e.episode_number FROM watch_state w JOIN episodes e ON e.id = w.episode_id JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot}")),
+            1
+        );
+        assert_eq!(queries::parser_version(&conn, root.to_str().unwrap()).unwrap(), parse::VERSION);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]

@@ -9,7 +9,12 @@ mod tests;
 
 use std::path::{Component, Path, PathBuf};
 
-pub use tv::season_from_dir;
+pub use tv::{loose_episode_number, season_from_dir, season_in_dir};
+use tv::Layout;
+
+/// Bump when parsing changes in a way that should regroup files already in the
+/// library: the next scan re-parses every file once.
+pub const VERSION: u32 = 2;
 
 use crate::config::LibraryKind;
 
@@ -39,6 +44,32 @@ pub struct EpisodeGuess {
     /// Usually one; several for multi-episode files (S01E01-E02).
     pub episodes: Vec<u32>,
     pub title: Option<String>,
+    /// The season came from this folder (relative to the library root) and the
+    /// episode number from a bare "- 26"-style name: it may be absolute numbering.
+    pub season_dir: Option<PathBuf>,
+}
+
+const TV_FOLDERS: &[&str] = &[
+    "tv", "tv shows", "tv series", "shows", "series", "television", "anime", "cartoons",
+];
+const MOVIE_FOLDERS: &[&str] = &["movies", "movie", "films", "film", "cinema"];
+
+/// Leading category folders ("Shows", "TV/Anime"): how many, and whether the last says TV.
+fn categories(dirs: &[String]) -> (usize, Option<bool>) {
+    let mut n = 0;
+    let mut tv = None;
+    for d in dirs {
+        let d = d.trim().to_lowercase();
+        if TV_FOLDERS.contains(&d.as_str()) {
+            tv = Some(true);
+        } else if MOVIE_FOLDERS.contains(&d.as_str()) {
+            tv = Some(false);
+        } else {
+            break;
+        }
+        n += 1;
+    }
+    (n, tv)
 }
 
 /// Parse a path relative to its library root.
@@ -59,10 +90,14 @@ pub fn parse(rel: &Path, kind: LibraryKind) -> Parsed {
     let as_movie = || {
         movie::parse(dirs.last().map(String::as_str), &stem).map_or(Parsed::Unknown, Parsed::Movie)
     };
-    match kind {
-        LibraryKind::Movies => as_movie(),
-        LibraryKind::Tv => tv::parse(&dirs, &stem, kind).map_or(Parsed::Unknown, Parsed::Episode),
-        LibraryKind::Mixed => match tv::parse(&dirs, &stem, kind) {
+    let (base, tv_folder) = categories(&dirs);
+    let episode = |layout| tv::parse(&dirs, &stem, layout);
+    match (kind, tv_folder) {
+        (LibraryKind::Movies, _) => as_movie(),
+        (LibraryKind::Tv, _) | (LibraryKind::Mixed, Some(true)) => {
+            episode(Layout::Shows { base }).map_or(Parsed::Unknown, Parsed::Episode)
+        }
+        (LibraryKind::Mixed, _) => match episode(Layout::Loose) {
             Some(ep) => Parsed::Episode(ep),
             None => as_movie(),
         },

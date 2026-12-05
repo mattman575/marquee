@@ -192,8 +192,15 @@ pub fn find_or_create_show(conn: &Connection, rec: &ShowRecord) -> Result<i64> {
     let year = rec.year.map(i64::from);
     let tmdb = rec.tmdb_id.map(i64::from);
 
-    let mut existing: Option<i64> = None;
-    if let Some(t) = tmdb {
+    // Same folder = same show, even if TMDB has since corrected the year.
+    let mut existing: Option<i64> = match &rec.folder_path {
+        Some(f) => conn
+            .prepare_cached("SELECT id FROM shows WHERE folder_path = ?1 ORDER BY id LIMIT 1")?
+            .query_row([f], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    if let (None, Some(t)) = (existing, tmdb) {
         existing = conn
             .prepare_cached("SELECT id FROM shows WHERE tmdb_id = ?1")?
             .query_row([t], |r| r.get(0))
@@ -214,7 +221,7 @@ pub fn find_or_create_show(conn: &Connection, rec: &ShowRecord) -> Result<i64> {
     if let Some(id) = existing {
         conn.prepare_cached(
             "UPDATE shows SET
-                year = COALESCE(year, ?2), folder_path = COALESCE(folder_path, ?3),
+                year = COALESCE(year, ?2), folder_path = COALESCE(?3, folder_path),
                 tmdb_id = COALESCE(tmdb_id, ?4), imdb_id = COALESCE(imdb_id, ?5),
                 overview = COALESCE(overview, ?6), poster_path = COALESCE(poster_path, ?7),
                 fanart_path = COALESCE(fanart_path, ?8)
@@ -230,6 +237,14 @@ pub fn find_or_create_show(conn: &Connection, rec: &ShowRecord) -> Result<i64> {
             rec.poster_path,
             rec.fanart_path
         ])?;
+        // Not matched yet and the files now say a different name (the parser got
+        // smarter): take it, and let the matcher try again with it.
+        conn.prepare_cached(
+            "UPDATE shows SET title = ?2, norm_title = ?3, sort_title = ?4,
+                match_state = 'unmatched', match_error = NULL
+             WHERE id = ?1 AND match_state IN ('unmatched', 'failed') AND norm_title <> ?3",
+        )?
+        .execute(params![id, rec.title, norm, sort_key(&rec.title)])?;
         return Ok(id);
     }
 
@@ -288,6 +303,65 @@ pub fn find_or_create_episode(
 /// Remove rows left behind when files were re-identified (e.g. renamed). Only
 /// touches rows with no files and no watch state; movies/shows also need to be
 /// unmatched (episode metadata is cheap to re-fetch).
+/// Parser version that last read every file under a library root (0 = never recorded).
+pub fn parser_version(conn: &Connection, root: &str) -> Result<u32> {
+    let v: Option<String> = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = 'parser_version:' || ?1")?
+        .query_row([root], |r| r.get(0))
+        .optional()?;
+    Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+pub fn set_parser_version(conn: &Connection, root: &str, v: u32) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('parser_version:' || ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![root, v.to_string()],
+    )?;
+    Ok(())
+}
+
+pub fn delete_files(conn: &Connection, ids: &[i64]) -> Result<()> {
+    let mut stmt = conn.prepare_cached("DELETE FROM files WHERE id = ?1")?;
+    for id in ids {
+        stmt.execute([id])?;
+    }
+    Ok(())
+}
+
+/// A file was regrouped (e.g. moved to another show by a smarter parser): carry the
+/// watch progress of the episodes it used to hold over to the ones it holds now.
+pub fn carry_watch_state(conn: &Connection, file_id: i64, new_episodes: &[i64]) -> Result<()> {
+    let old: Vec<i64> = conn
+        .prepare_cached("SELECT episode_id FROM file_episodes WHERE file_id = ?1 ORDER BY episode_id")?
+        .query_map([file_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if old.len() != new_episodes.len() || old == new_episodes {
+        return Ok(());
+    }
+    let mut mv = conn.prepare_cached(
+        "UPDATE watch_state SET episode_id = ?2 WHERE episode_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM watch_state WHERE episode_id = ?2)",
+    )?;
+    for (o, n) in old.iter().zip(new_episodes) {
+        if o != n {
+            mv.execute([o, n])?;
+        }
+    }
+    Ok(())
+}
+
+/// After a full re-parse: shows and movies nothing points at any more go, whatever
+/// their match state (a wrongly split "Show Season 2" may have been matched or failed).
+pub fn prune_regrouped(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DELETE FROM shows WHERE NOT EXISTS (SELECT 1 FROM seasons s WHERE s.show_id = shows.id);
+         DELETE FROM movies WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.movie_id = movies.id)
+            AND NOT EXISTS (SELECT 1 FROM watch_state w WHERE w.movie_id = movies.id);",
+    )?;
+    Ok(())
+}
+
 pub fn prune_orphans(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DELETE FROM movies WHERE match_state = 'unmatched'
