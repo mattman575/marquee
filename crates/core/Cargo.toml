@@ -1,0 +1,14 @@
+[package]
+name = "marquee-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+directories = "6.0.0"
+quick-xml = "0.42.0"
+regex-lite = "0.1.9"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+walkdir = "2.5.1"

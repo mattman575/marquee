@@ -1,0 +1,19 @@
+# marquee configuration — copy to ~/.config/marquee/config.toml
+#
+# TMDB v3 API key (or v4 read token). The TMDB_API_KEY environment variable overrides this.
+tmdb_api_key = ""
+
+# Follow symlinks while scanning (default: false).
+# follow_symlinks = false
+
+# Database location (default: ~/.local/share/marquee/library.db).
+# db_path = "~/.local/share/marquee/library.db"
+
+# kind = "movies" | "tv" | "mixed"
+[[library]]
+path = "~/Videos/Movies"
+kind = "movies"
+
+[[library]]
+path = "~/Videos/TV"
+kind = "tv"

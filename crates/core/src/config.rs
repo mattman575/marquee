@@ -1,0 +1,114 @@
+//! `~/.config/marquee/config.toml`. `TMDB_API_KEY` in the environment overrides the file.
+
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use serde::Deserialize;
+
+use crate::{Error, Result};
+
+pub const EXAMPLE: &str = include_str!("../../../config.example.toml");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibraryKind {
+    Movies,
+    Tv,
+    Mixed,
+}
+
+impl LibraryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LibraryKind::Movies => "movies",
+            LibraryKind::Tv => "tv",
+            LibraryKind::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Library {
+    pub path: PathBuf,
+    pub kind: LibraryKind,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub tmdb_api_key: Option<String>,
+    /// Follow symlinks while scanning. Off by default (avoids loops and double-counting).
+    #[serde(default)]
+    pub follow_symlinks: bool,
+    /// Override the database location (default: XDG data dir).
+    #[serde(default)]
+    pub db_path: Option<PathBuf>,
+    #[serde(default, rename = "library")]
+    pub libraries: Vec<Library>,
+}
+
+pub fn project_dirs() -> Result<ProjectDirs> {
+    ProjectDirs::from("", "", "marquee")
+        .ok_or_else(|| Error::Config("could not determine home directory".into()))
+}
+
+pub fn default_config_path() -> Result<PathBuf> {
+    Ok(project_dirs()?.config_dir().join("config.toml"))
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut cfg = Self::parse(&text)?;
+        if let Ok(key) = std::env::var("TMDB_API_KEY")
+            && !key.trim().is_empty()
+        {
+            cfg.tmdb_api_key = Some(key.trim().to_owned());
+        }
+        Ok(cfg)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut cfg: Config = toml::from_str(text)?;
+        for lib in &mut cfg.libraries {
+            lib.path = expand_tilde(&lib.path);
+        }
+        if let Some(p) = &cfg.db_path {
+            cfg.db_path = Some(expand_tilde(p));
+        }
+        cfg.tmdb_api_key = cfg.tmdb_api_key.filter(|k| !k.trim().is_empty());
+        Ok(cfg)
+    }
+
+    pub fn db_path(&self) -> Result<PathBuf> {
+        match &self.db_path {
+            Some(p) => Ok(p.clone()),
+            None => Ok(project_dirs()?.data_dir().join("library.db")),
+        }
+    }
+}
+
+fn expand_tilde(p: &Path) -> PathBuf {
+    if let Ok(rest) = p.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    p.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_parses() {
+        let cfg = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(cfg.libraries.len(), 2);
+        assert_eq!(cfg.libraries[1].kind, LibraryKind::Tv);
+        assert!(!cfg.follow_symlinks);
+        assert!(cfg.tmdb_api_key.is_none());
+    }
+}
