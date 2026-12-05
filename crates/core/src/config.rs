@@ -84,6 +84,10 @@ pub enum PlayerMode {
 pub struct Config {
     #[serde(default)]
     pub tmdb_api_key: Option<String>,
+    /// OMDb key (free at omdbapi.com) for Rotten Tomatoes, IMDb and Metacritic
+    /// scores. Optional: without it those scores are just not shown.
+    #[serde(default)]
+    pub omdb_api_key: Option<String>,
     /// Follow symlinks while scanning. Off by default (avoids loops and double-counting).
     #[serde(default)]
     pub follow_symlinks: bool,
@@ -120,6 +124,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             tmdb_api_key: None,
+            omdb_api_key: None,
             follow_symlinks: false,
             db_path: None,
             language: default_language(),
@@ -193,6 +198,7 @@ impl Config {
             cfg.db_path = Some(expand_tilde(p));
         }
         cfg.tmdb_api_key = cfg.tmdb_api_key.filter(|k| !k.trim().is_empty());
+        cfg.omdb_api_key = cfg.omdb_api_key.filter(|k| !k.trim().is_empty());
         Ok(cfg)
     }
 
@@ -366,6 +372,12 @@ pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
             Some(s(new.tmdb_api_key.as_deref().unwrap_or("").trim())),
             new.tmdb_api_key.is_none(),
         ),
+        (
+            "omdb_api_key",
+            old.omdb_api_key != new.omdb_api_key,
+            Some(s(new.omdb_api_key.as_deref().unwrap_or("").trim())),
+            new.omdb_api_key.is_none(),
+        ),
         ("language", old.language != new.language, Some(s(new.language.trim())), new.language == d.language),
         (
             "tmdb_concurrency",
@@ -398,6 +410,7 @@ pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
     let mut expect = new.clone();
     expect.libraries = old.libraries.clone();
     expect.tmdb_api_key = expect.tmdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
+    expect.omdb_api_key = expect.omdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
     expect.language = expect.language.trim().to_owned();
     expect.mpv_path = expect.mpv_path.trim().to_owned();
     if check != expect {

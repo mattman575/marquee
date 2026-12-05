@@ -9,6 +9,7 @@ pub mod images;
 pub mod model;
 pub mod parse;
 pub mod player;
+pub mod quality;
 pub mod watcher;
 pub mod scanner;
 pub mod sidecar;

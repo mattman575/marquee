@@ -21,7 +21,7 @@ use marquee_core::config::{self, Config, LibraryKind, PlayerMode};
 use marquee_core::db::watch::{self, WatchTarget};
 use marquee_core::db::{self, queries};
 use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
-use marquee_core::model::{MovieDetail, MovieRow, ShowDetail, ShowRow};
+use marquee_core::model::{MovieDetail, MovieRow, PlaylistDetail, PlaylistRow, ShowDetail, ShowRow};
 use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
 use marquee_core::watcher;
@@ -39,6 +39,12 @@ pub enum FromBackend {
     Library(Library),
     Movie(Option<Box<MovieDetail>>),
     Show(Option<Box<ShowDetail>>),
+    Playlists(Vec<PlaylistRow>),
+    Playlist(Option<Box<PlaylistDetail>>),
+    /// A playlist was created (e.g. from "Add to playlist > New…").
+    PlaylistCreated(i64),
+    /// "Play all": the last item wasn't finished, so the rest isn't played.
+    QueueStopped,
     /// Progress line for the status bar.
     Status(String),
     /// Scan finished (library may have new rows) — reload.
@@ -127,6 +133,18 @@ pub enum ToReader {
     /// Spawn external mpv (embedded player unavailable).
     PlayExternal(PlayRequest),
     SetWatched { target: WatchTarget, watched: bool },
+    SetFavorite { show: bool, id: i64, favorite: bool },
+    LoadPlaylists,
+    Playlist(i64),
+    /// New playlist, optionally starting with a movie.
+    CreatePlaylist { name: String, movie: Option<i64> },
+    RenamePlaylist { id: i64, name: String },
+    DeletePlaylist(i64),
+    AddToPlaylist { playlist: i64, movie: i64 },
+    RemoveFromPlaylist { playlist: i64, movie: i64 },
+    MoveInPlaylist { playlist: i64, movie: i64, to: usize },
+    /// "Play all": play `next` if `after` (just played) was watched to the end.
+    ContinueQueue { after: i64, next: i64 },
     Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
     AddLibrary { path: PathBuf, kind: LibraryKind },
     RemoveLibrary(PathBuf),
@@ -233,6 +251,7 @@ fn reader_main(
 
     // Startup: show what the DB has right away, then sync in the background.
     send_library(&notify, &conn);
+    send_playlists(&notify, &conn);
     notify.send(FromBackend::PlayerSetup(PlayerSetup {
         mode: cfg.player,
         mpv_args: cfg.mpv_args.clone(),
@@ -258,19 +277,7 @@ fn reader_main(
     let playing = Arc::new(AtomicBool::new(false));
     for cmd in commands {
         match cmd {
-            ToReader::Play { file_id, from_start } => match watch::playable(&conn, file_id) {
-                Ok(Some(item)) => {
-                    let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
-                    let req = PlayRequest { source: item.path, title: item.title, target: item.target, start };
-                    if cfg.player == PlayerMode::External {
-                        play_external(&notify, &cfg, &db_path, &playing, req);
-                    } else {
-                        notify.send(FromBackend::PlayEmbedded(req));
-                    }
-                }
-                Ok(None) => notify.send(FromBackend::Error("that file is no longer in the library".into())),
-                Err(e) => notify.send(FromBackend::Error(e.to_string())),
-            },
+            ToReader::Play { file_id, from_start } => play_file(&notify, &conn, &cfg, &db_path, &playing, file_id, from_start),
             ToReader::PlayExternal(req) => play_external(&notify, &cfg, &db_path, &playing, req),
             ToReader::SetWatched { target, watched } => match watch::set_watched(&conn, &target, watched) {
                 Ok(()) => notify.send(FromBackend::WatchChanged),
@@ -325,15 +332,118 @@ fn reader_main(
                 send_library(&notify, &conn);
             }
             ToReader::LoadLibrary => send_library(&notify, &conn),
-            ToReader::Movie(id) => match queries::movie_detail(&conn, id) {
-                Ok(d) => notify.send(FromBackend::Movie(d.map(Box::new))),
+            ToReader::Movie(id) => {
+                match queries::movie_detail(&conn, id) {
+                    Ok(d) => notify.send(FromBackend::Movie(d.map(Box::new))),
+                    Err(e) => notify.send(FromBackend::Error(e.to_string())),
+                }
+                // Read the files' real quality once, then show the page again with it.
+                if probe_files(&conn, id)
+                    && let Ok(d) = queries::movie_detail(&conn, id)
+                {
+                    notify.send(FromBackend::Movie(d.map(Box::new)));
+                }
+            }
+            ToReader::SetFavorite { show, id, favorite } => match queries::set_favorite(&conn, show, id, favorite) {
+                Ok(()) => notify.send(FromBackend::WatchChanged),
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
             },
+            ToReader::LoadPlaylists => send_playlists(&notify, &conn),
+            ToReader::Playlist(id) => match queries::playlist_detail(&conn, id) {
+                Ok(d) => notify.send(FromBackend::Playlist(d.map(Box::new))),
+                Err(e) => notify.send(FromBackend::Error(e.to_string())),
+            },
+            ToReader::CreatePlaylist { name, movie } => {
+                let made = queries::create_playlist(&conn, &name)
+                    .and_then(|id| movie.map_or(Ok(()), |m| queries::add_to_playlist(&conn, id, m)).map(|()| id));
+                match made {
+                    Ok(id) => {
+                        notify.send(FromBackend::PlaylistCreated(id));
+                        playlists_changed(&notify, &conn);
+                    }
+                    Err(e) => notify.send(FromBackend::Error(e.to_string())),
+                }
+            }
+            ToReader::RenamePlaylist { id, name } => edit(&notify, &conn, queries::rename_playlist(&conn, id, &name)),
+            ToReader::DeletePlaylist(id) => edit(&notify, &conn, queries::delete_playlist(&conn, id)),
+            ToReader::AddToPlaylist { playlist, movie } => {
+                edit(&notify, &conn, queries::add_to_playlist(&conn, playlist, movie));
+            }
+            ToReader::RemoveFromPlaylist { playlist, movie } => {
+                edit(&notify, &conn, queries::remove_from_playlist(&conn, playlist, movie));
+            }
+            ToReader::MoveInPlaylist { playlist, movie, to } => {
+                edit(&notify, &conn, queries::move_in_playlist(&conn, playlist, movie, to));
+            }
+            ToReader::ContinueQueue { after, next } => {
+                let finished = watch::playable(&conn, after).ok().flatten().and_then(|p| p.state).is_some_and(|s| s.watched);
+                if finished {
+                    play_file(&notify, &conn, &cfg, &db_path, &playing, next, false);
+                } else {
+                    notify.send(FromBackend::QueueStopped);
+                }
+            }
             ToReader::Show(id) => match queries::show_detail(&conn, id) {
                 Ok(d) => notify.send(FromBackend::Show(d.map(Box::new))),
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
             },
         }
+    }
+}
+
+fn play_file(
+    notify: &Notify,
+    conn: &Connection,
+    cfg: &Config,
+    db_path: &std::path::Path,
+    playing: &Arc<AtomicBool>,
+    file_id: i64,
+    from_start: bool,
+) {
+    match watch::playable(conn, file_id) {
+        Ok(Some(item)) => {
+            let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
+            let req = PlayRequest { source: item.path, title: item.title, target: item.target, start };
+            if cfg.player == PlayerMode::External {
+                play_external(notify, cfg, db_path, playing, req);
+            } else {
+                notify.send(FromBackend::PlayEmbedded(req));
+            }
+        }
+        Ok(None) => notify.send(FromBackend::Error("that file is no longer in the library".into())),
+        Err(e) => notify.send(FromBackend::Error(e.to_string())),
+    }
+}
+
+/// ffprobe the movie's files that haven't been read yet. True if anything new was stored.
+fn probe_files(conn: &Connection, movie_id: i64) -> bool {
+    let Ok(files) = queries::unprobed_files(conn, movie_id) else { return false };
+    let mut stored = false;
+    for (id, path) in files {
+        // None: ffprobe isn't installed. Leave the files unprobed for when it is.
+        let Some(info) = marquee_core::quality::probe(std::path::Path::new(&path)) else { return stored };
+        stored |= queries::store_media(conn, id, &info).is_ok();
+    }
+    stored
+}
+
+fn send_playlists(notify: &Notify, conn: &Connection) {
+    match queries::list_playlists(conn) {
+        Ok(p) => notify.send(FromBackend::Playlists(p)),
+        Err(e) => notify.send(FromBackend::Error(e.to_string())),
+    }
+}
+
+/// Playlists changed: the list, and whatever page shows them, need reloading.
+fn playlists_changed(notify: &Notify, conn: &Connection) {
+    send_playlists(notify, conn);
+    notify.send(FromBackend::WatchChanged);
+}
+
+fn edit(notify: &Notify, conn: &Connection, result: marquee_core::Result<()>) {
+    match result {
+        Ok(()) => playlists_changed(notify, conn),
+        Err(e) => notify.send(FromBackend::Error(e.to_string())),
     }
 }
 

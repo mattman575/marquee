@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("001_init.sql"),
     include_str!("002_metadata.sql"),
     include_str!("003_meta.sql"),
+    include_str!("004_movie_info.sql"),
 ];
 
 pub fn run(conn: &mut Connection) -> Result<()> {

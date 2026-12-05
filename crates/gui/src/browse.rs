@@ -12,12 +12,14 @@ pub enum Filter {
     Unwatched,
     InProgress,
     Watched,
+    Favorites,
     /// No TMDB match (not found, or not fetched yet).
     Unmatched,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 5] = [Filter::All, Filter::Unwatched, Filter::InProgress, Filter::Watched, Filter::Unmatched];
+    pub const ALL: [Filter; 6] =
+        [Filter::All, Filter::Unwatched, Filter::InProgress, Filter::Watched, Filter::Favorites, Filter::Unmatched];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -25,6 +27,7 @@ impl Filter {
             Filter::Unwatched => "Unwatched",
             Filter::InProgress => "In progress",
             Filter::Watched => "Watched",
+            Filter::Favorites => "Favorites",
             Filter::Unmatched => "Unmatched",
         }
     }
@@ -37,10 +40,12 @@ pub enum Sort {
     Year,
     Added,
     Rating,
+    /// Rotten Tomatoes (movies with an OMDb key).
+    Critics,
 }
 
 impl Sort {
-    pub const ALL: [Sort; 4] = [Sort::Title, Sort::Year, Sort::Added, Sort::Rating];
+    pub const ALL: [Sort; 5] = [Sort::Title, Sort::Year, Sort::Added, Sort::Rating, Sort::Critics];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -48,6 +53,7 @@ impl Sort {
             Sort::Year => "Newest",
             Sort::Added => "Recently added",
             Sort::Rating => "Rating",
+            Sort::Critics => "Rotten Tomatoes",
         }
     }
 }
@@ -58,12 +64,20 @@ pub struct Browse {
     pub query: String,
     pub filter: Filter,
     pub genre: Option<String>,
+    /// A TMDB keyword picked on a movie page.
+    pub tag: Option<String>,
+    /// Age rating ("PG-13").
+    pub rated: Option<String>,
     pub sort: Sort,
 }
 
 impl Browse {
     pub fn is_default(&self) -> bool {
-        self.query.trim().is_empty() && self.filter == Filter::All && self.genre.is_none()
+        self.query.trim().is_empty()
+            && self.filter == Filter::All
+            && self.genre.is_none()
+            && self.tag.is_none()
+            && self.rated.is_none()
     }
 }
 
@@ -84,6 +98,11 @@ pub struct Entry<'a> {
     pub added_at: i64,
     pub progress: Seen,
     pub match_state: &'a str,
+    pub favorite: bool,
+    pub keywords: Option<&'a str>,
+    pub people: Option<&'a str>,
+    pub certification: Option<&'a str>,
+    pub rt_score: Option<u8>,
 }
 
 impl<'a> From<&'a MovieRow> for Entry<'a> {
@@ -101,6 +120,11 @@ impl<'a> From<&'a MovieRow> for Entry<'a> {
                 (false, None) => Seen::Unwatched,
             },
             match_state: &m.match_state,
+            favorite: m.favorite,
+            keywords: m.keywords.as_deref(),
+            people: m.people.as_deref(),
+            certification: m.certification.as_deref(),
+            rt_score: m.rt_score,
         }
     }
 }
@@ -123,6 +147,11 @@ impl<'a> From<&'a ShowRow> for Entry<'a> {
                 Seen::Unwatched
             },
             match_state: &s.match_state,
+            favorite: s.favorite,
+            keywords: None,
+            people: None,
+            certification: None,
+            rt_score: None,
         }
     }
 }
@@ -153,7 +182,30 @@ fn fold(s: &str) -> String {
 }
 
 fn genres<'a>(e: &Entry<'a>) -> impl Iterator<Item = &'a str> + use<'a> {
-    e.genres.into_iter().flat_map(|g| g.split(", ")).filter(|g| !g.is_empty())
+    list(e.genres)
+}
+
+/// Items of a ", "-joined column.
+pub fn list(v: Option<&str>) -> impl Iterator<Item = &str> {
+    v.into_iter().flat_map(|g| g.split(", ")).filter(|g| !g.is_empty())
+}
+
+/// Every age rating in `items`, most common first.
+pub fn all_ratings<'a, T: 'a>(items: &'a [T]) -> Vec<String>
+where
+    &'a T: Into<Entry<'a>>,
+{
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for item in items {
+        if let Some(c) = item.into().certification {
+            match counts.iter_mut().find(|(x, _)| x == c) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((c.to_owned(), 1)),
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts.into_iter().map(|(c, _)| c).collect()
 }
 
 /// Every genre that occurs in `items`, sorted.
@@ -179,6 +231,7 @@ fn matches(e: &Entry<'_>, b: &Browse, words: &[String]) -> bool {
         Filter::Unwatched => e.progress != Seen::Watched,
         Filter::InProgress => e.progress == Seen::InProgress,
         Filter::Watched => e.progress == Seen::Watched,
+        Filter::Favorites => e.favorite,
         Filter::Unmatched => matches!(e.match_state, "unmatched" | "failed"),
     };
     if !progress_ok {
@@ -189,15 +242,25 @@ fn matches(e: &Entry<'_>, b: &Browse, words: &[String]) -> bool {
     {
         return false;
     }
+    if let Some(t) = &b.tag
+        && !list(e.keywords).any(|x| x == t)
+    {
+        return false;
+    }
+    if b.rated.is_some() && e.certification != b.rated.as_deref() {
+        return false;
+    }
     if words.is_empty() {
         return true;
     }
-    // Every word must appear (as a word prefix) in the title, original title or year.
+    // Every word must appear (as a word prefix) in the title, original title, year,
+    // or the names of the directors and main cast.
     let hay = format!(
-        " {} {} {}",
+        " {} {} {} {}",
         fold(e.title),
         e.original_title.map(fold).unwrap_or_default(),
-        e.year.map(|y| y.to_string()).unwrap_or_default()
+        e.year.map(|y| y.to_string()).unwrap_or_default(),
+        e.people.map(fold).unwrap_or_default()
     );
     words.iter().all(|w| hay.contains(&format!(" {w}")))
 }
@@ -219,6 +282,7 @@ where
             let r = |i: usize| entries[i].rating.unwrap_or(-1.0);
             r(b).total_cmp(&r(a))
         }),
+        Sort::Critics => idx.sort_by_key(|&i| std::cmp::Reverse(entries[i].rt_score)),
     }
     idx
 }
@@ -243,6 +307,11 @@ mod tests {
             genres: Some(genres.into()),
             rating: Some(id as f64),
             added_at: 100 - id,
+            favorite: id == 2,
+            certification: Some(if id == 3 { "R" } else { "PG-13" }.into()),
+            keywords: (id == 2).then(|| "dc comics, joker".into()),
+            people: (id == 3).then(|| "Luc Besson, Jean Reno, Natalie Portman".into()),
+            rt_score: [None, Some(92), Some(94), Some(73), None][id as usize],
         }
     }
 
@@ -291,5 +360,18 @@ mod tests {
         assert_eq!(s(Sort::Year), vec![3, 1, 2, 0]);
         assert_eq!(s(Sort::Added), vec![0, 1, 2, 3]);
         assert_eq!(s(Sort::Rating), vec![3, 2, 1, 0]);
+        assert_eq!(s(Sort::Critics), vec![1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn favorites_tags_ratings_people() {
+        let l = lib();
+        assert_eq!(select(&l, &Browse { filter: Filter::Favorites, ..Default::default() }), vec![1]);
+        assert_eq!(select(&l, &Browse { tag: Some("joker".into()), ..Default::default() }), vec![1]);
+        assert_eq!(select(&l, &Browse { tag: Some("jok".into()), ..Default::default() }), Vec::<usize>::new());
+        assert_eq!(select(&l, &Browse { rated: Some("R".into()), ..Default::default() }), vec![2]);
+        assert_eq!(all_ratings(&l), vec!["PG-13", "R"]);
+        assert_eq!(select(&l, &q("natalie")), vec![2], "cast is searchable");
+        assert_eq!(select(&l, &q("besson")), vec![2], "director is searchable");
     }
 }

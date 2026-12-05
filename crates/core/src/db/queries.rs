@@ -8,9 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
 use crate::model::{
-    EpisodeDetail, EpisodeRow, FileRow, MovieDetail, MovieRow, SeasonDetail, ShowDetail, ShowRow, Stats,
-    WatchState,
+    CastMember, EpisodeDetail, EpisodeRow, FileRow, MovieDetail, MovieRow, PlaylistDetail, PlaylistItem,
+    PlaylistRow, SeasonDetail, ShowDetail, ShowRow, Stats, WatchState,
 };
+use crate::quality::MediaInfo;
 use crate::parse::clean::{normalize, sort_key};
 
 pub fn now() -> i64 {
@@ -398,7 +399,8 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
     let mut stmt = conn.prepare(
         "SELECT m.id, m.title, m.year, m.tmdb_id, m.match_state, COUNT(f.id), m.poster_path,
                 m.poster_cache, w.position_s, w.duration_s, w.watched,
-                m.original_title, m.genres, m.rating, MAX(f.added_at)
+                m.original_title, m.genres, m.rating, MAX(f.added_at),
+                m.favorite, m.certification, m.keywords, m.directors, m.cast_list, m.rt_score
          FROM movies m JOIN files f ON f.movie_id = m.id AND f.missing = 0
          LEFT JOIN watch_state w ON w.movie_id = m.id
          GROUP BY m.id ORDER BY m.sort_title, m.year",
@@ -419,9 +421,49 @@ pub fn list_movies(conn: &Connection) -> Result<Vec<MovieRow>> {
             genres: r.get(12)?,
             rating: r.get(13)?,
             added_at: r.get(14)?,
+            favorite: r.get(15)?,
+            certification: r.get(16)?,
+            keywords: r.get(17)?,
+            people: people(r.get(18)?, r.get(19)?),
+            rt_score: opt_u8(r.get(20)?),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Directors and the top-billed cast as one ", "-joined string (for search).
+fn people(directors: Option<String>, cast: Option<String>) -> Option<String> {
+    let cast = parse_cast(cast.as_deref());
+    let names = directors.into_iter().chain(cast.into_iter().take(10).map(|c| c.name)).collect::<Vec<_>>();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// `cast_list` column: one "Name<TAB>Character" per line.
+pub fn parse_cast(text: Option<&str>) -> Vec<CastMember> {
+    text.unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (name, character) = l.split_once('\t').unwrap_or((l, ""));
+            let name = name.trim();
+            (!name.is_empty()).then(|| CastMember {
+                name: name.to_owned(),
+                character: Some(character.trim().to_owned()).filter(|c| !c.is_empty()),
+            })
+        })
+        .collect()
+}
+
+pub fn format_cast(cast: &[CastMember]) -> Option<String> {
+    let text = cast
+        .iter()
+        .map(|c| format!("{}\t{}", c.name.replace(['\t', '\n'], " "), c.character.as_deref().unwrap_or("").replace(['\t', '\n'], " ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn opt_u8(v: Option<i64>) -> Option<u8> {
+    v.and_then(|x| u8::try_from(x).ok())
 }
 
 /// Shows with at least one present episode file, in sort order.
@@ -431,7 +473,7 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
                 COUNT(DISTINCT se.id), COUNT(DISTINCT e.id), sh.poster_path, sh.poster_cache,
                 COUNT(DISTINCT CASE WHEN COALESCE(w.watched, 0) = 0 THEN e.id END),
                 COUNT(DISTINCT CASE WHEN w.watched = 0 AND w.position_s > 0 THEN e.id END),
-                sh.original_title, sh.genres, sh.rating, MAX(f.added_at)
+                sh.original_title, sh.genres, sh.rating, MAX(f.added_at), sh.favorite
          FROM shows sh
          JOIN seasons se ON se.show_id = sh.id
          JOIN episodes e ON e.season_id = se.id
@@ -457,6 +499,7 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
             genres: r.get(12)?,
             rating: r.get(13)?,
             added_at: r.get(14)?,
+            favorite: r.get(15)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -490,7 +533,9 @@ pub fn movie_detail(conn: &Connection, id: i64) -> Result<Option<MovieDetail>> {
         .query_row(
             "SELECT m.id, title, original_title, year, tagline, overview, runtime_min, genres, rating,
                     release_date, tmdb_id, match_state, poster_cache, fanart_cache,
-                    w.position_s, w.duration_s, w.watched, w.last_played
+                    w.position_s, w.duration_s, w.watched, w.last_played,
+                    certification, directors, writers, studios, cast_list, language, keywords,
+                    imdb_id, rt_score, imdb_rating, metascore, favorite
              FROM movies m LEFT JOIN watch_state w ON w.movie_id = m.id WHERE m.id = ?1",
             [id],
             |r| {
@@ -514,16 +559,49 @@ pub fn movie_detail(conn: &Connection, id: i64) -> Result<Option<MovieDetail>> {
                         w.last_played = r.get(17).ok().flatten();
                         w
                     }),
+                    certification: r.get(18)?,
+                    directors: r.get(19)?,
+                    writers: r.get(20)?,
+                    studios: r.get(21)?,
+                    cast: parse_cast(r.get::<_, Option<String>>(22)?.as_deref()),
+                    language: r.get(23)?,
+                    keywords: r.get(24)?,
+                    imdb_id: r.get(25)?,
+                    rt_score: opt_u8(r.get(26)?),
+                    imdb_rating: r.get(27)?,
+                    metascore: opt_u8(r.get(28)?),
+                    favorite: r.get(29)?,
+                    playlists: Vec::new(),
                 })
             },
         )
         .optional()?;
     let Some(mut d) = detail else { return Ok(None) };
-    let mut stmt =
-        conn.prepare("SELECT id, path, size FROM files WHERE movie_id = ?1 AND missing = 0 ORDER BY size DESC")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, path, size, probed_at IS NOT NULL, width, height, video_codec, hdr, audio_codec, audio_channels
+         FROM files WHERE movie_id = ?1 AND missing = 0 ORDER BY size DESC",
+    )?;
     d.files = stmt
-        .query_map([id], |r| Ok(FileRow { id: r.get(0)?, path: r.get(1)?, size: r.get(2)? }))?
+        .query_map([id], |r| {
+            let media = match r.get::<_, bool>(3)? {
+                true => Some(MediaInfo {
+                    width: r.get(4)?,
+                    height: r.get(5)?,
+                    video_codec: r.get(6)?,
+                    hdr: r.get(7)?,
+                    audio_codec: r.get(8)?,
+                    audio_channels: r.get(9)?,
+                }),
+                false => None,
+            };
+            Ok(FileRow { id: r.get(0)?, path: r.get(1)?, size: r.get(2)?, media })
+        })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.name FROM playlist_items i JOIN playlists p ON p.id = i.playlist_id
+         WHERE i.movie_id = ?1 ORDER BY p.name COLLATE NOCASE",
+    )?;
+    d.playlists = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Some(d))
 }
 
@@ -532,7 +610,7 @@ pub fn show_detail(conn: &Connection, id: i64) -> Result<Option<ShowDetail>> {
     let detail = conn
         .query_row(
             "SELECT id, title, original_title, year, overview, status, genres, rating, first_air_date,
-                    tmdb_id, match_state, poster_cache, fanart_cache
+                    tmdb_id, match_state, poster_cache, fanart_cache, favorite
              FROM shows WHERE id = ?1",
             [id],
             |r| {
@@ -551,6 +629,7 @@ pub fn show_detail(conn: &Connection, id: i64) -> Result<Option<ShowDetail>> {
                     poster_cache: r.get(11)?,
                     fanart_cache: r.get(12)?,
                     seasons: Vec::new(),
+                    favorite: r.get(13)?,
                 })
             },
         )
@@ -600,7 +679,7 @@ pub fn show_detail(conn: &Connection, id: i64) -> Result<Option<ShowDetail>> {
                 }),
             });
         }
-        eps.last_mut().unwrap().files.push(FileRow { id: r.get(11)?, path: r.get(12)?, size: r.get(13)? });
+        eps.last_mut().unwrap().files.push(FileRow { id: r.get(11)?, path: r.get(12)?, size: r.get(13)?, media: None });
     }
     // Specials last, like most players.
     d.seasons.sort_by_key(|s| (s.number == 0, s.number));
@@ -646,4 +725,138 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
             })
         },
     )?)
+}
+
+// ---------------------------------------------------------------- favorites
+
+pub fn set_favorite(conn: &Connection, show: bool, id: i64, favorite: bool) -> Result<()> {
+    let table = if show { "shows" } else { "movies" };
+    conn.execute(&format!("UPDATE {table} SET favorite = ?2 WHERE id = ?1"), params![id, favorite])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- file quality
+
+/// Present files of a movie that ffprobe hasn't read yet.
+pub fn unprobed_files(conn: &Connection, movie_id: i64) -> Result<Vec<(i64, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT id, path FROM files WHERE movie_id = ?1 AND missing = 0 AND probed_at IS NULL")?;
+    Ok(stmt.query_map([movie_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn store_media(conn: &Connection, file_id: i64, m: &MediaInfo) -> Result<()> {
+    conn.execute(
+        "UPDATE files SET width = ?2, height = ?3, video_codec = ?4, hdr = ?5, audio_codec = ?6,
+            audio_channels = ?7, probed_at = ?8
+         WHERE id = ?1",
+        params![file_id, m.width, m.height, m.video_codec, m.hdr, m.audio_codec, m.audio_channels, now()],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- playlists
+
+pub fn list_playlists(conn: &Connection) -> Result<Vec<PlaylistRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.name, COUNT(i.movie_id) FROM playlists p
+         LEFT JOIN playlist_items i ON i.playlist_id = p.id
+         GROUP BY p.id ORDER BY p.name COLLATE NOCASE, p.id",
+    )?;
+    let mut rows: Vec<PlaylistRow> = stmt
+        .query_map([], |r| Ok(PlaylistRow { id: r.get(0)?, name: r.get(1)?, count: r.get(2)?, posters: Vec::new() }))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut posters = conn.prepare(
+        "SELECT m.poster_cache FROM playlist_items i JOIN movies m ON m.id = i.movie_id
+         WHERE i.playlist_id = ?1 AND m.poster_cache IS NOT NULL ORDER BY i.position LIMIT 4",
+    )?;
+    for p in &mut rows {
+        p.posters = posters.query_map([p.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(rows)
+}
+
+pub fn playlist_detail(conn: &Connection, id: i64) -> Result<Option<PlaylistDetail>> {
+    let name: Option<String> =
+        conn.query_row("SELECT name FROM playlists WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+    let Some(name) = name else { return Ok(None) };
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.title, m.year, m.runtime_min, m.poster_cache,
+                (SELECT f.id FROM files f WHERE f.movie_id = m.id AND f.missing = 0 ORDER BY f.size DESC LIMIT 1),
+                COALESCE(w.watched, 0)
+         FROM playlist_items i JOIN movies m ON m.id = i.movie_id
+         LEFT JOIN watch_state w ON w.movie_id = m.id
+         WHERE i.playlist_id = ?1 ORDER BY i.position",
+    )?;
+    let items = stmt
+        .query_map([id], |r| {
+            Ok(PlaylistItem {
+                movie_id: r.get(0)?,
+                title: r.get(1)?,
+                year: opt_u16(r.get(2)?),
+                runtime_min: opt_u32(r.get(3)?),
+                poster_cache: r.get(4)?,
+                file_id: r.get(5)?,
+                watched: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(PlaylistDetail { id, name, items }))
+}
+
+fn clean_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(crate::Error::Config("a playlist needs a name".into()));
+    }
+    Ok(name.chars().take(200).collect())
+}
+
+pub fn create_playlist(conn: &Connection, name: &str) -> Result<i64> {
+    let name = clean_name(name)?;
+    Ok(conn.query_row(
+        "INSERT INTO playlists (name, created_at) VALUES (?1, ?2) RETURNING id",
+        params![name, now()],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn rename_playlist(conn: &Connection, id: i64, name: &str) -> Result<()> {
+    conn.execute("UPDATE playlists SET name = ?2 WHERE id = ?1", params![id, clean_name(name)?])?;
+    Ok(())
+}
+
+pub fn delete_playlist(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM playlists WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Append (no-op if it's already in the playlist).
+pub fn add_to_playlist(conn: &Connection, playlist: i64, movie: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO playlist_items (playlist_id, movie_id, position)
+         VALUES (?1, ?2, (SELECT COALESCE(MAX(position), 0) + 1 FROM playlist_items WHERE playlist_id = ?1))",
+        params![playlist, movie],
+    )?;
+    Ok(())
+}
+
+pub fn remove_from_playlist(conn: &Connection, playlist: i64, movie: i64) -> Result<()> {
+    conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?1 AND movie_id = ?2", params![playlist, movie])?;
+    Ok(())
+}
+
+/// Move a movie `to` a 0-based index in its playlist; the rest shift around it.
+pub fn move_in_playlist(conn: &Connection, playlist: i64, movie: i64, to: usize) -> Result<()> {
+    let mut order: Vec<i64> = conn
+        .prepare("SELECT movie_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position")?
+        .query_map([playlist], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(from) = order.iter().position(|&m| m == movie) else { return Ok(()) };
+    order.remove(from);
+    order.insert(to.min(order.len()), movie);
+    let mut stmt = conn.prepare("UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND movie_id = ?2")?;
+    for (i, m) in order.iter().enumerate() {
+        stmt.execute(params![playlist, m, i as i64 + 1])?;
+    }
+    Ok(())
 }

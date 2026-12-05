@@ -5,6 +5,7 @@
 
 pub mod art;
 pub mod fix;
+pub mod omdb;
 pub mod score;
 pub mod sync;
 pub mod tmdb;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use marquee_core::config::Config;
 use marquee_core::db::matching::{
-    self, ArtCache, EpisodeMeta, MovieJob, MovieMeta, SeasonMeta, ShowJob, ShowMeta,
+    self, ArtCache, EpisodeMeta, MovieJob, MovieMeta, MovieRatings, SeasonMeta, ShowJob, ShowMeta,
 };
 use marquee_core::images::{
     FANART_WIDTHS, POSTER_WIDTHS, SEASON_POSTER_WIDTHS, STILL_WIDTHS, local_stem, movie_stem,
@@ -18,6 +18,8 @@ use marquee_core::rusqlite::Connection;
 use tokio::task::JoinSet;
 
 use crate::art;
+use crate::omdb::Omdb;
+use marquee_core::model::CastMember;
 use crate::score::{Candidate, pick};
 use crate::tmdb::{MovieDetails, SeasonDetails, Tmdb, TmdbError, TvDetails, non_empty, year_of};
 
@@ -28,6 +30,10 @@ pub struct Ctx {
     pub tmdb: Tmdb,
     pub images_dir: PathBuf,
     pub download_stills: bool,
+    /// Rotten Tomatoes / IMDb / Metacritic scores, if an OMDb key is set.
+    pub omdb: Option<Omdb>,
+    /// Country for age ratings ("US" from "en-US").
+    pub region: String,
 }
 
 impl Ctx {
@@ -37,10 +43,16 @@ impl Ctx {
         })?;
         let tmdb = Tmdb::new(key, &cfg.language, cfg.tmdb_concurrency)
             .map_err(|e| Error::Config(e.to_string()))?;
+        let omdb = match cfg.omdb_api_key.as_deref() {
+            Some(k) => Some(Omdb::new(k).map_err(|e| Error::Config(e.to_string()))?),
+            None => None,
+        };
         Ok(Arc::new(Ctx {
             tmdb,
             images_dir: marquee_core::images::images_dir()?,
             download_stills: cfg.download_stills,
+            omdb,
+            region: region_of(&cfg.language),
         }))
     }
 }
@@ -77,7 +89,7 @@ pub async fn match_pending(
     retry_failed: bool,
     on_event: impl FnMut(&Event),
 ) -> Result<Summary> {
-    let movies = matching::pending_movies(conn, retry_failed)?;
+    let movies = matching::pending_movies(conn, retry_failed, ctx.omdb.is_some())?;
     let shows = matching::pending_shows(conn, retry_failed)?;
     run(conn, ctx, movies, shows, on_event).await
 }
@@ -112,6 +124,10 @@ pub fn runtime() -> tokio::runtime::Runtime {
 
 pub(crate) enum Done {
     Movie(MovieJob, ArtCache, std::result::Result<MovieMeta, TmdbError>),
+    /// Scores only, for a movie that has everything else.
+    Ratings(MovieJob, std::result::Result<MovieRatings, String>),
+    /// Nothing done (OMDb refused the key earlier in this run; reported once).
+    Skipped,
     Show(ShowJob, ArtCache, std::result::Result<ShowResult, TmdbError>),
 }
 
@@ -194,14 +210,32 @@ fn flush(
         match done {
             Done::Movie(job, art, Ok(meta)) => {
                 matching::apply_movie_match(&tx, job.id, &meta, &art)?;
-                summary.matched += 1;
-                let outcome = Outcome::Matched { tmdb_id: meta.tmdb_id, title: meta.title, year: meta.year };
+                let outcome = if job.matched {
+                    summary.updated += 1;
+                    Outcome::Updated { episodes: 0 }
+                } else {
+                    summary.matched += 1;
+                    Outcome::Matched { tmdb_id: meta.tmdb_id, title: meta.title, year: meta.year }
+                };
                 on_event(&Event::Movie { title: job.title, year: job.year, outcome });
             }
             Done::Movie(job, art, Err(e)) => {
-                matching::record_movie_failure(&tx, job.id, failure_state(&e), &e.to_string(), &art)?;
+                // A failed details refresh must not un-match an already matched movie.
+                if !job.matched {
+                    matching::record_movie_failure(&tx, job.id, failure_state(&e), &e.to_string(), &art)?;
+                }
                 let outcome = count_failure(summary, e);
                 on_event(&Event::Movie { title: job.title, year: job.year, outcome });
+            }
+            Done::Ratings(job, Ok(r)) => {
+                matching::apply_movie_ratings(&tx, job.id, &r)?;
+                summary.updated += 1;
+                on_event(&Event::Movie { title: job.title, year: job.year, outcome: Outcome::Updated { episodes: 0 } });
+            }
+            Done::Skipped => {}
+            Done::Ratings(job, Err(e)) => {
+                summary.errors += 1;
+                on_event(&Event::Movie { title: job.title, year: job.year, outcome: Outcome::Error(e) });
             }
             Done::Show(job, art, Ok(r)) => {
                 matching::apply_show_match(&tx, job.id, r.details.as_ref(), &art, &r.seasons, &r.fetched)?;
@@ -330,9 +364,82 @@ async fn resolve_movie(tmdb: &Tmdb, job: &MovieJob) -> std::result::Result<u32, 
     Err(TmdbError::NotFound)
 }
 
-pub(crate) fn movie_meta(d: MovieDetails) -> MovieMeta {
+/// "en-US" -> "US"; just a language ("de") -> its usual country; else "US".
+fn region_of(language: &str) -> String {
+    match language.split_once('-') {
+        Some((_, r)) if r.len() == 2 => r.to_uppercase(),
+        _ => match language {
+            "en" => "US",
+            "de" => "DE",
+            "fr" => "FR",
+            "es" => "ES",
+            "it" => "IT",
+            "ja" => "JP",
+            "ko" => "KR",
+            "pt" => "BR",
+            "nl" => "NL",
+            "sv" => "SE",
+            _ => "US",
+        }
+        .to_owned(),
+    }
+}
+
+/// Age rating for `region` (falling back to the US): the theatrical release's if
+/// it has one, else any release's.
+fn certification(d: &MovieDetails, region: &str) -> Option<String> {
+    let results = &d.release_dates.as_ref()?.results;
+    let for_country = |c: &str| {
+        let rel = &results.iter().find(|r| r.iso_3166_1 == c)?.release_dates;
+        let rated = |r: &&crate::tmdb::Release| !r.certification.trim().is_empty();
+        rel.iter().filter(rated).find(|r| r.kind == 3).or_else(|| rel.iter().find(rated)).map(|r| r.certification.trim().to_owned())
+    };
+    for_country(region).or_else(|| for_country("US"))
+}
+
+/// Up to `max` distinct names, ", "-joined.
+fn names<'a>(it: impl Iterator<Item = &'a str>, max: usize) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for n in it {
+        if !out.contains(&n) && out.len() < max {
+            out.push(n);
+        }
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+pub(crate) fn movie_meta(d: MovieDetails, region: &str) -> MovieMeta {
     let genres = d.genres.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ");
+    let credits = d.credits.clone().unwrap_or_default();
+    let crew = |pred: &dyn Fn(&crate::tmdb::CrewCredit) -> bool, max| {
+        names(credits.crew.iter().filter(|c| pred(c)).map(|c| c.name.as_str()), max)
+    };
+    let mut cast = credits.cast.clone();
+    cast.sort_by_key(|c| c.order);
+    let language = d.original_language.as_deref().map(|code| {
+        d.spoken_languages
+            .iter()
+            .find(|l| l.iso_639_1 == code)
+            .and_then(|l| l.english_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| code.to_uppercase())
+    });
     MovieMeta {
+        certification: certification(&d, region),
+        directors: crew(&|c| c.job == "Director", 4),
+        writers: crew(
+            &|c| c.department == "Writing" && matches!(c.job.as_str(), "Screenplay" | "Writer" | "Story" | "Novel" | "Author" | "Book"),
+            6,
+        ),
+        studios: names(d.production_companies.iter().map(|c| c.name.as_str()), 4),
+        cast: cast
+            .into_iter()
+            .take(20)
+            .map(|c| CastMember { name: c.name, character: non_empty(c.character) })
+            .collect(),
+        language,
+        keywords: d.keywords.as_ref().and_then(|k| names(k.keywords.iter().map(|k| k.name.as_str()), 30)),
+        ratings: None,
         tmdb_id: d.id,
         year: year_of(d.release_date.as_deref()),
         original_title: non_empty(d.original_title).filter(|o| *o != d.title),
@@ -350,9 +457,24 @@ pub(crate) fn movie_meta(d: MovieDetails) -> MovieMeta {
 }
 
 pub(crate) async fn movie_task(ctx: Arc<Ctx>, job: MovieJob) -> Done {
+    if job.matched && !job.needs_details {
+        if ctx.omdb.as_ref().is_some_and(Omdb::stopped) {
+            return Done::Skipped;
+        }
+        let result = match (&ctx.omdb, job.imdb_id.as_deref()) {
+            (Some(omdb), Some(imdb)) => omdb.ratings(imdb).await.map_err(|e| e.to_string()),
+            _ => Err("no OMDb key or IMDb id".into()),
+        };
+        return Done::Ratings(job, result);
+    }
     let result = async {
         let id = resolve_movie(&ctx.tmdb, &job).await?;
-        Ok(movie_meta(ctx.tmdb.movie(id).await?))
+        let mut meta = movie_meta(ctx.tmdb.movie(id).await?, &ctx.region);
+        if let (Some(omdb), Some(imdb)) = (&ctx.omdb, meta.imdb_id.as_deref().or(job.imdb_id.as_deref())) {
+            // A refused key or a network error just leaves the scores for next time.
+            meta.ratings = omdb.ratings(imdb).await.ok();
+        }
+        Ok(meta)
     }
     .await;
     let (remote, paths) = match &result {

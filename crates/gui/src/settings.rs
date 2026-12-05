@@ -73,6 +73,7 @@ pub struct SettingsDialog {
     info: SettingsInfo,
     draft: Config,
     key_text: String,
+    omdb_text: String,
     show_key: bool,
     args_text: String,
     db_text: String,
@@ -123,6 +124,7 @@ impl SettingsDialog {
             draft: info.file.clone(),
             info,
             key_text: String::new(),
+            omdb_text: String::new(),
             show_key: false,
             args_text: String::new(),
             db_text: String::new(),
@@ -140,6 +142,7 @@ impl SettingsDialog {
         let f = &self.info.file;
         self.draft = f.clone();
         self.key_text = f.tmdb_api_key.clone().unwrap_or_default();
+        self.omdb_text = f.omdb_api_key.clone().unwrap_or_default();
         self.args_text = config::join_args(&f.mpv_args);
         self.db_text = f.db_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     }
@@ -148,6 +151,7 @@ impl SettingsDialog {
     fn built(&self) -> Config {
         let mut c = self.draft.clone();
         c.tmdb_api_key = Some(self.key_text.trim().to_owned()).filter(|k| !k.is_empty());
+        c.omdb_api_key = Some(self.omdb_text.trim().to_owned()).filter(|k| !k.is_empty());
         c.mpv_args = config::split_args(&self.args_text);
         c.db_path = Some(self.db_text.trim()).filter(|t| !t.is_empty()).map(expand_tilde);
         c.language = c.language.trim().to_owned();
@@ -181,6 +185,7 @@ impl SettingsDialog {
     /// Screenshot mode: pretend the user typed these values.
     pub fn set_draft_for_test(&mut self, c: Config) {
         self.key_text = c.tmdb_api_key.clone().unwrap_or_default();
+        self.omdb_text = c.omdb_api_key.clone().unwrap_or_default();
         self.args_text = config::join_args(&c.mpv_args);
         self.db_text = c.db_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.draft = c;
@@ -372,6 +377,19 @@ impl SettingsDialog {
         if self.info.env_key {
             warn(ui, "The TMDB_API_KEY environment variable is set and is used instead of this key.");
         }
+
+        heading(ui, "Critic scores (OMDb API key, optional)");
+        note(ui, "Rotten Tomatoes, IMDb and Metacritic scores on movie pages come from OMDb. TMDB doesn't have them.");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.omdb_text)
+                .password(!self.show_key)
+                .hint_text("OMDb API key")
+                .desired_width(360.0),
+        );
+        if ui.link("Get a free key at omdbapi.com (1,000 movies a day)").clicked() {
+            open_path(Path::new("https://www.omdbapi.com/apikey.aspx"));
+        }
+        note(ui, "Scores are fetched once per movie on the next sync.");
 
         heading(ui, "Language");
         ui.horizontal(|ui| {

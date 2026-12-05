@@ -29,6 +29,11 @@ pub enum Step {
     WaitEnd,
     ShowsGrid,
     OpenFirstShow,
+    /// MARQUEE_SCREENSHOTS_PLAYLISTS=1: the playlists tab, then its first playlist.
+    PlaylistsGrid,
+    OpenFirstPlaylist,
+    /// Scroll the open page down to this offset (points).
+    Scroll(f32),
     /// M5 steps (MARQUEE_SCREENSHOTS_M5=1): type a search on the movies tab,
     Search(&'static str),
     /// open "Fix match" for the first visible movie,
@@ -88,6 +93,29 @@ impl Shots {
         if std::env::var_os("MARQUEE_SCREENSHOTS_FOLDER").is_some() {
             let names = vec!["f0-welcome", "f1-browser", "f2-folders", "f3-library"];
             let steps: Vec<fn() -> Step> = vec![|| Step::OpenFolders, || Step::AddFolder, || Step::CloseFolders, || Step::Quit];
+            return Some(Shots {
+                dir,
+                step: 0,
+                settled_frames: 0,
+                in_flight: None,
+                started: *crate::START.get_or_init(Instant::now),
+                first_library_frame: None,
+                names,
+                steps,
+                not_before: None,
+                waiting_for_end: false,
+            });
+        }
+        if std::env::var_os("MARQUEE_SCREENSHOTS_PLAYLISTS").is_some() {
+            let names = vec!["1-movies-grid", "2-movie-detail", "2b-movie-facts", "2c-movie-tags", "p1-playlists", "p2-playlist"];
+            let steps: Vec<fn() -> Step> = vec![
+                || Step::OpenFirstMovie,
+                || Step::Scroll(420.0),
+                || Step::Scroll(840.0),
+                || Step::PlaylistsGrid,
+                || Step::OpenFirstPlaylist,
+                || Step::Quit,
+            ];
             return Some(Shots {
                 dir,
                 step: 0,

@@ -9,7 +9,8 @@ use eframe::egui::{
 };
 use marquee_core::images::{FANART_WIDTHS, POSTER_WIDTHS, STILL_WIDTHS, best_width};
 use marquee_core::db::watch::WatchTarget;
-use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail, WatchState};
+use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, PlaylistDetail, PlaylistRow, ShowDetail, WatchState};
+use marquee_core::quality;
 use marquee_core::player::format_time;
 
 use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, SyncJob, ToReader};
@@ -37,12 +38,14 @@ const TEXTURE_CAPACITY: usize = 300;
 enum Tab {
     Movies,
     Shows,
+    Playlists,
 }
 
 enum View {
     Grid,
     Movie { id: i64, detail: Loading<MovieDetail> },
     Show { id: i64, detail: Loading<ShowDetail>, season: usize },
+    Playlist { id: i64, detail: Loading<PlaylistDetail> },
 }
 
 /// Something a page asked for; carried out after drawing.
@@ -50,6 +53,30 @@ enum Action {
     Play { file_id: i64, from_start: bool },
     SetWatched { target: WatchTarget, watched: bool },
     Fix { shows: bool, id: i64, title: String, year: Option<u16>, current: Option<u32> },
+    Favorite { show: bool, id: i64, favorite: bool },
+    /// Playlist edits and other plain backend requests.
+    Send(ToReader),
+    /// Ask for a name, then create a playlist (with this movie in it).
+    NewPlaylist { movie: Option<i64> },
+    RenamePlaylist { id: i64, name: String },
+    DeletePlaylist { id: i64, name: String },
+    OpenMovie(i64),
+    OpenPlaylist(i64),
+    /// Play these files one after another (each only if the one before was finished).
+    PlayAll(Vec<i64>),
+    /// Movies grid narrowed to a tag, or searched for a name.
+    Browse { tag: Option<String>, query: Option<String> },
+}
+
+/// Small name prompt for new / renamed playlists.
+struct NameDialog {
+    name: String,
+    target: NameTarget,
+}
+
+enum NameTarget {
+    New { movie: Option<i64> },
+    Rename(i64),
 }
 
 /// Grid rows passing the current search/filter, cached until an input changes.
@@ -57,6 +84,7 @@ struct Visible {
     key: (Tab, Browse, u64),
     rows: Vec<usize>,
     genres: Vec<String>,
+    ratings: Vec<String>,
 }
 
 /// Corner decoration on a grid card.
@@ -74,6 +102,7 @@ struct Card<'a> {
     sub: String,
     poster: Option<&'a str>,
     badge: Badge,
+    favorite: bool,
 }
 
 enum Loading<T> {
@@ -117,7 +146,14 @@ pub struct MarqueeApp {
     /// Live playback line while mpv is open.
     playing: Option<String>,
     /// Search / filter / sort, per tab.
-    browse: [Browse; 2],
+    browse: [Browse; 3],
+    playlists: Vec<PlaylistRow>,
+    name_dialog: Option<NameDialog>,
+    /// Playlist waiting for "Delete?" to be confirmed: (id, name).
+    confirm_delete: Option<(i64, String)>,
+    /// "Play all": the file playing now, and the ones still to come.
+    queue_current: Option<i64>,
+    queue: Vec<i64>,
     visible: Option<Visible>,
     /// Bumped on every library reload (invalidates `visible`).
     generation: u64,
@@ -142,6 +178,8 @@ pub struct MarqueeApp {
     /// mpv options changed: recreate the built-in player before the next play.
     reset_player: bool,
     shots: Option<Shots>,
+    /// Screenshot mode: scroll the detail page to this offset on the next frame.
+    scroll_to: Option<f32>,
 }
 
 impl MarqueeApp {
@@ -163,6 +201,11 @@ impl MarqueeApp {
             syncing: false,
             playing: None,
             browse: Default::default(),
+            playlists: Vec::new(),
+            name_dialog: None,
+            confirm_delete: None,
+            queue_current: None,
+            queue: Vec::new(),
             visible: None,
             generation: 0,
             focus_search: false,
@@ -180,6 +223,7 @@ impl MarqueeApp {
             settings: None,
             reset_player: false,
             shots: Shots::from_env(),
+            scroll_to: None,
         }
     }
 
@@ -211,6 +255,23 @@ impl MarqueeApp {
                         }
                         *detail = d.map_or(Loading::Missing, Loading::Ready);
                     }
+                }
+                FromBackend::Playlists(p) => self.playlists = p,
+                FromBackend::Playlist(d) => {
+                    if let View::Playlist { id, detail } = &mut self.view
+                        && d.as_ref().is_none_or(|d| d.id == *id)
+                    {
+                        *detail = d.map_or(Loading::Missing, Loading::Ready);
+                    }
+                }
+                FromBackend::PlaylistCreated(id) => {
+                    if matches!(self.view, View::Grid) && self.tab == Tab::Playlists {
+                        self.open_playlist(id);
+                    }
+                }
+                FromBackend::QueueStopped => {
+                    self.stop_queue();
+                    self.status = "Playlist stopped: the last movie wasn't watched to the end".into();
                 }
                 FromBackend::Status(s) => {
                     self.syncing = true;
@@ -271,6 +332,7 @@ impl MarqueeApp {
                     self.playing = None;
                     self.status = summary;
                     self.reload();
+                    self.continue_queue();
                 }
                 FromBackend::WatchChanged => self.reload(),
                 FromBackend::SearchResults { seq, result } => {
@@ -285,7 +347,7 @@ impl MarqueeApp {
                         let showing_old = match &self.view {
                             View::Movie { id, .. } => !shows && *id == old_id,
                             View::Show { id, .. } => shows && *id == old_id,
-                            View::Grid => false,
+                            View::Grid | View::Playlist { .. } => false,
                         };
                         self.art.textures.clear_failed();
                         if showing_old && new_id != old_id {
@@ -316,11 +378,36 @@ impl MarqueeApp {
     /// Re-query the library and whatever detail page is open.
     fn reload(&self) {
         self.backend.send(ToReader::LoadLibrary);
+        self.backend.send(ToReader::LoadPlaylists);
         match &self.view {
             View::Movie { id, .. } => self.backend.send(ToReader::Movie(*id)),
             View::Show { id, .. } => self.backend.send(ToReader::Show(*id)),
+            View::Playlist { id, .. } => self.backend.send(ToReader::Playlist(*id)),
             View::Grid => {}
         }
+    }
+
+    /// After a playlist item ends: play the next one if this one was finished.
+    fn continue_queue(&mut self) {
+        let Some(after) = self.queue_current else { return };
+        if self.queue.is_empty() {
+            self.stop_queue();
+            return;
+        }
+        let next = self.queue.remove(0);
+        self.queue_current = Some(next);
+        self.status = format!("Up next ({} left after this)…", self.queue.len());
+        self.backend.send(ToReader::ContinueQueue { after, next });
+    }
+
+    fn stop_queue(&mut self) {
+        self.queue.clear();
+        self.queue_current = None;
+    }
+
+    fn open_playlist(&mut self, id: i64) {
+        self.view = View::Playlist { id, detail: Loading::Pending };
+        self.backend.send(ToReader::Playlist(id));
     }
 
     fn act(&mut self, action: Action) {
@@ -329,8 +416,39 @@ impl MarqueeApp {
                 if self.in_player || self.embedded_active() {
                     return;
                 }
+                self.stop_queue();
                 self.status = "Starting playback…".into();
                 self.backend.send(ToReader::Play { file_id, from_start });
+            }
+            Action::PlayAll(files) => {
+                if self.in_player || self.embedded_active() {
+                    return;
+                }
+                let Some((&first, rest)) = files.split_first() else {
+                    self.status = "Nothing in this playlist can be played".into();
+                    return;
+                };
+                self.queue = rest.to_vec();
+                self.queue_current = Some(first);
+                self.status = format!("Playing playlist ({} movies)…", files.len());
+                self.backend.send(ToReader::Play { file_id: first, from_start: false });
+            }
+            Action::Favorite { show, id, favorite } => self.backend.send(ToReader::SetFavorite { show, id, favorite }),
+            Action::Send(cmd) => self.backend.send(cmd),
+            Action::NewPlaylist { movie } => {
+                self.name_dialog = Some(NameDialog { name: String::new(), target: NameTarget::New { movie } });
+            }
+            Action::RenamePlaylist { id, name } => {
+                self.name_dialog = Some(NameDialog { name, target: NameTarget::Rename(id) });
+            }
+            Action::DeletePlaylist { id, name } => self.confirm_delete = Some((id, name)),
+            Action::OpenMovie(id) => self.open_movie(id),
+            Action::OpenPlaylist(id) => self.open_playlist(id),
+            Action::Browse { tag, query } => {
+                self.tab = Tab::Movies;
+                self.view = View::Grid;
+                let sort = self.browse[0].sort;
+                self.browse[0] = Browse { tag, query: query.unwrap_or_default(), sort, ..Default::default() };
             }
             Action::SetWatched { target, watched } => self.backend.send(ToReader::SetWatched { target, watched }),
             Action::Fix { shows, id, title, year, current } => {
@@ -401,6 +519,7 @@ impl MarqueeApp {
         match self.tab {
             Tab::Movies => 0,
             Tab::Shows => 1,
+            Tab::Playlists => 2,
         }
     }
 
@@ -413,11 +532,14 @@ impl MarqueeApp {
         if self.visible.as_ref().is_some_and(|v| v.key == key) {
             return;
         }
-        let (rows, genres) = match self.tab {
-            Tab::Movies => (browse::select(&lib.movies, b), browse::all_genres(&lib.movies)),
-            Tab::Shows => (browse::select(&lib.shows, b), browse::all_genres(&lib.shows)),
+        let (rows, genres, ratings) = match self.tab {
+            Tab::Movies => {
+                (browse::select(&lib.movies, b), browse::all_genres(&lib.movies), browse::all_ratings(&lib.movies))
+            }
+            Tab::Shows => (browse::select(&lib.shows, b), browse::all_genres(&lib.shows), Vec::new()),
+            Tab::Playlists => (Vec::new(), Vec::new(), Vec::new()),
         };
-        self.visible = Some(Visible { key, rows, genres });
+        self.visible = Some(Visible { key, rows, genres, ratings });
     }
 
     fn open_movie(&mut self, id: i64) {
@@ -430,6 +552,79 @@ impl MarqueeApp {
         self.backend.send(ToReader::Show(id));
     }
 
+    /// "Name this playlist" and "Delete playlist?" prompts.
+    fn playlist_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(d) = &mut self.name_dialog {
+            let mut close = false;
+            let mut submit = false;
+            egui::Modal::new(egui::Id::unique("playlist-name")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                let title = match d.target {
+                    NameTarget::New { .. } => "New playlist",
+                    NameTarget::Rename(_) => "Rename playlist",
+                };
+                ui.label(RichText::new(title).size(18.0).strong());
+                ui.add_space(8.0);
+                let field = ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Name").desired_width(f32::INFINITY));
+                if !field.has_focus() && !field.lost_focus() {
+                    field.request_focus();
+                }
+                submit = field.lost_focus() && ui.input(|i| i.key_pressed(KeyCode::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = !d.name.trim().is_empty();
+                    let label = if matches!(d.target, NameTarget::New { .. }) { "Create" } else { "Rename" };
+                    submit |= ui.add_enabled(ok, egui::Button::new(label)).clicked();
+                    submit &= ok;
+                    close = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(KeyCode::Escape));
+                });
+            });
+            if submit {
+                let name = d.name.trim().to_owned();
+                match d.target {
+                    NameTarget::New { movie } => {
+                        self.status = match movie {
+                            Some(_) => format!("Created playlist {name} and added the movie"),
+                            None => format!("Created playlist {name}"),
+                        };
+                        self.backend.send(ToReader::CreatePlaylist { name, movie });
+                        close = true;
+                    }
+                    NameTarget::Rename(id) => {
+                        self.backend.send(ToReader::RenamePlaylist { id, name });
+                        close = true;
+                    }
+                }
+            }
+            if close {
+                self.name_dialog = None;
+            }
+        }
+        if let Some((id, name)) = self.confirm_delete.clone() {
+            let mut close = false;
+            egui::Modal::new(egui::Id::unique("playlist-delete")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(RichText::new(format!("Delete “{name}”?")).size(18.0).strong());
+                ui.label("The movies stay in your library.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let delete = egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(180, 60, 60));
+                    if ui.add(delete).clicked() {
+                        self.backend.send(ToReader::DeletePlaylist(id));
+                        if matches!(self.view, View::Playlist { id: open, .. } if open == id) {
+                            self.view = View::Grid;
+                        }
+                        close = true;
+                    }
+                    close |= ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(KeyCode::Escape));
+                });
+            });
+            if close {
+                self.confirm_delete = None;
+            }
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add_space(MARGIN - 8.0);
@@ -440,18 +635,21 @@ impl MarqueeApp {
                     self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
                 ui.selectable_value(&mut self.tab, Tab::Movies, format!("Movies  {movies}"));
                 ui.selectable_value(&mut self.tab, Tab::Shows, format!("Shows  {shows}"));
+                ui.selectable_value(&mut self.tab, Tab::Playlists, format!("Playlists  {}", self.playlists.len()));
                 ui.add_space(16.0);
                 let i = self.tab_index();
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.browse[i].query)
-                        .hint_text("Search  ( / )")
-                        .desired_width(220.0),
-                );
-                if std::mem::take(&mut self.focus_search) {
-                    search.request_focus();
-                }
-                if !self.browse[i].query.is_empty() && ui.small_button("x").on_hover_text("Clear search").clicked() {
-                    self.browse[i].query.clear();
+                if self.tab != Tab::Playlists {
+                    let search = ui.add(
+                        egui::TextEdit::singleline(&mut self.browse[i].query)
+                            .hint_text("Search titles, people  ( / )")
+                            .desired_width(240.0),
+                    );
+                    if std::mem::take(&mut self.focus_search) {
+                        search.request_focus();
+                    }
+                    if !self.browse[i].query.is_empty() && ui.small_button("x").on_hover_text("Clear search").clicked() {
+                        self.browse[i].query.clear();
+                    }
                 }
             } else if ui.button("‹  Back").clicked() {
                 self.view = View::Grid;
@@ -536,6 +734,7 @@ impl eframe::App for MarqueeApp {
                 }
             }
         }
+        self.playlist_dialogs(&ctx);
         if let Some(dialog) = &mut self.folders
             && let Some(a) = dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default())
         {
@@ -554,6 +753,7 @@ impl eframe::App for MarqueeApp {
                 self.leave_player(&ctx);
             }
             self.reload();
+            self.continue_queue();
         }
         if !self.in_player {
             let typing = ctx.memory(|m| m.focused().is_some());
@@ -561,7 +761,8 @@ impl eframe::App for MarqueeApp {
             if ui.input(|i| i.modifiers.command && i.key_pressed(KeyCode::Comma)) && self.settings.is_none() {
                 self.open_settings(Section::Library);
             }
-            if self.fix.is_none() && self.folders.is_none() && self.settings.is_none() && back {
+            let dialog_open = self.name_dialog.is_some() || self.confirm_delete.is_some();
+            if self.fix.is_none() && self.folders.is_none() && self.settings.is_none() && !dialog_open && back {
                 match self.view {
                     View::Grid => self.browse[self.tab_index()].query.clear(),
                     _ => self.view = View::Grid,
@@ -569,6 +770,9 @@ impl eframe::App for MarqueeApp {
             }
             let find = ui.input(|i| (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash)));
             if find && self.fix.is_none() {
+                if self.tab == Tab::Playlists {
+                    self.tab = Tab::Movies;
+                }
                 self.view = View::Grid;
                 self.focus_search = true;
             }
@@ -585,6 +789,7 @@ impl eframe::App for MarqueeApp {
                 .show(ui, |ui| back = player_ui::show(ui, player, ui_state));
             if back {
                 player.stop();
+                self.stop_queue(); // Back ends "Play all" too
                 self.leave_player(&ctx);
             }
         } else {
@@ -609,16 +814,21 @@ impl eframe::App for MarqueeApp {
                     let mut open: Option<(Tab, i64)> = None;
                     let mut action: Option<Action> = None;
                     match &mut self.view {
+                        View::Grid if self.tab == Tab::Playlists => {
+                            if let Some(id) = playlists_grid(ui, &mut self.art, &self.playlists, &mut action) {
+                                action = Some(Action::OpenPlaylist(id));
+                            }
+                        }
                         View::Grid => {
-                            let tab_i = match self.tab {
-                                Tab::Movies => 0,
-                                Tab::Shows => 1,
-                            };
+                            let tab_i = self.tab_index();
                             let total = if self.tab == Tab::Movies { library.movies.len() } else { library.shows.len() };
                             let empty: (Vec<usize>, Vec<String>) = Default::default();
-                            let (rows, genres) = self.visible.as_ref().map_or((&empty.0, &empty.1), |v| (&v.rows, &v.genres));
+                            let (rows, genres, ratings) = self
+                                .visible
+                                .as_ref()
+                                .map_or((&empty.0, &empty.1, &empty.1), |v| (&v.rows, &v.genres, &v.ratings));
                             if total > 0 {
-                                filter_bar(ui, &mut self.browse[tab_i], genres, rows.len(), total);
+                                filter_bar(ui, &mut self.browse[tab_i], genres, ratings, rows.len(), total);
                             }
                             let clicked = match self.tab {
                                 Tab::Movies => grid(ui, &mut self.art, "movies", rows.len(), |i| {
@@ -631,9 +841,10 @@ impl eframe::App for MarqueeApp {
                                     Card {
                                         id: m.id,
                                         title: &m.title,
-                                        sub: m.year.map(|y| y.to_string()).unwrap_or_default(),
+                                        sub: meta_line(&[m.year.map(|y| y.to_string()), m.certification.clone(), m.rt_score.map(|r| format!("RT {r}%"))]),
                                         poster: m.poster_cache.as_deref(),
                                         badge,
+                                        favorite: m.favorite,
                                     }
                                 }),
                                 Tab::Shows => grid(ui, &mut self.art, "shows", rows.len(), |i| {
@@ -644,8 +855,9 @@ impl eframe::App for MarqueeApp {
                                         None => seasons,
                                     };
                                     let badge = if s.unwatched_count == 0 { Badge::Watched } else { Badge::Unwatched(s.unwatched_count) };
-                                    Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge }
+                                    Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge, favorite: s.favorite }
                                 }),
+                                Tab::Playlists => None,
                             };
                             if let Some(id) = clicked {
                                 open = Some((self.tab, id));
@@ -685,12 +897,21 @@ impl eframe::App for MarqueeApp {
                             }
                         }
                         View::Movie { detail, .. } => match detail {
-                            Loading::Ready(d) => movie_page(ui, &mut self.art, d, &mut action),
+                            Loading::Ready(d) => movie_page(ui, &mut self.art, d, &self.playlists, self.scroll_to.take(), &mut action),
                             Loading::Pending => centered(ui, |ui| {
                                 ui.spinner();
                             }),
                             Loading::Missing => centered(ui, |ui| {
                                 ui.label("This item is no longer in the library.");
+                            }),
+                        },
+                        View::Playlist { detail, .. } => match detail {
+                            Loading::Ready(d) => playlist_page(ui, &mut self.art, d, &mut action),
+                            Loading::Pending => centered(ui, |ui| {
+                                ui.spinner();
+                            }),
+                            Loading::Missing => centered(ui, |ui| {
+                                ui.label("This playlist was deleted.");
                             }),
                         },
                         View::Show { detail, season, .. } => match detail {
@@ -706,6 +927,7 @@ impl eframe::App for MarqueeApp {
                     match open {
                         Some((Tab::Movies, id)) => self.open_movie(id),
                         Some((Tab::Shows, id)) => self.open_show(id),
+                        Some((Tab::Playlists, id)) => self.open_playlist(id),
                         None => {}
                     }
                     if let Some(a) = action {
@@ -799,6 +1021,16 @@ impl eframe::App for MarqueeApp {
                     self.view = View::Grid;
                     self.tab = Tab::Shows;
                 }
+                Some(Step::Scroll(y)) => self.scroll_to = Some(y),
+                Some(Step::PlaylistsGrid) => {
+                    self.view = View::Grid;
+                    self.tab = Tab::Playlists;
+                }
+                Some(Step::OpenFirstPlaylist) => {
+                    if let Some(id) = self.playlists.first().map(|p| p.id) {
+                        self.open_playlist(id);
+                    }
+                }
                 Some(Step::OpenFirstShow) => {
                     if let Some(id) = self.library.as_ref().and_then(|l| l.shows.first()).map(|s| s.id) {
                         self.open_show(id);
@@ -841,13 +1073,14 @@ fn detail_state(view: &View) -> Option<bool> {
         View::Grid => None,
         View::Movie { detail, .. } => Some(!matches!(detail, Loading::Pending)),
         View::Show { detail, .. } => Some(!matches!(detail, Loading::Pending)),
+        View::Playlist { detail, .. } => Some(!matches!(detail, Loading::Pending)),
     }
 }
 
 // ---------------------------------------------------------------- grid
 
 /// Filter / genre / sort controls above the grid.
-fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], shown: usize, total: usize) {
+fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], ratings: &[String], shown: usize, total: usize) {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(MARGIN);
@@ -865,11 +1098,26 @@ fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], shown: usize
                     }
                 });
         }
+        if !ratings.is_empty() {
+            egui::ComboBox::from_id_salt("rated")
+                .selected_text(b.rated.as_deref().map_or("All ratings".to_owned(), |r| format!("Rated {r}")))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut b.rated, None, "All ratings");
+                    for r in ratings {
+                        ui.selectable_value(&mut b.rated, Some(r.clone()), r);
+                    }
+                });
+        }
         egui::ComboBox::from_id_salt("sort").selected_text(format!("Sort: {}", b.sort.label())).show_ui(ui, |ui| {
             for s in Sort::ALL {
                 ui.selectable_value(&mut b.sort, s, s.label());
             }
         });
+        if let Some(t) = b.tag.clone()
+            && ui.button(format!("Tag: {t}   x")).on_hover_text("Stop filtering by this tag").clicked()
+        {
+            b.tag = None;
+        }
         if !b.is_default() {
             ui.label(RichText::new(format!("{shown} of {total}")).weak());
         }
@@ -933,6 +1181,9 @@ fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, c: &Card<'_>) -> bo
         None => placeholder(ui, poster_rect, title),
     }
     paint_badge(ui, poster_rect, c.badge);
+    if c.favorite {
+        paint_heart(ui, pos2(poster_rect.min.x + 16.0, poster_rect.min.y + 16.0), 11.0);
+    }
     if resp.hovered() {
         ui.painter().rect_stroke(
             poster_rect,
@@ -969,6 +1220,32 @@ fn paint_badge(ui: &egui::Ui, rect: Rect, badge: Badge) {
         }
         Badge::Progress(p) => paint_progress(ui, rect, p),
     }
+}
+
+const HEART_RED: Color32 = Color32::from_rgb(235, 70, 90);
+
+/// Favorite marker on a poster: a heart on a dark disc.
+fn paint_heart(ui: &egui::Ui, center: egui::Pos2, r: f32) {
+    ui.painter().circle_filled(center, r, Color32::from_black_alpha(150));
+    heart_shape(ui.painter(), center, r * 0.62, HEART_RED);
+}
+
+/// A heart `s` wide either side of `center`, drawn as two circles and a
+/// triangle (the default fonts have no heart glyph).
+fn heart_shape(painter: &egui::Painter, center: egui::Pos2, s: f32, color: Color32) {
+    let lobe = s * 0.5;
+    let top = center.y - s * 0.25;
+    painter.circle_filled(pos2(center.x - lobe * 0.95, top), lobe, color);
+    painter.circle_filled(pos2(center.x + lobe * 0.95, top), lobe, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(center.x - s * 0.98, top + lobe * 0.35),
+            pos2(center.x + s * 0.98, top + lobe * 0.35),
+            pos2(center.x, center.y + s * 0.85),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 fn paint_check(ui: &egui::Ui, center: egui::Pos2, r: f32) {
@@ -1181,19 +1458,42 @@ fn files_section(ui: &mut egui::Ui, files: &[FileRow], action: &mut Option<Actio
                 *action = Some(Action::Play { file_id: f.id, from_start: false });
             }
             ui.label(RichText::new(fmt_size(f.size)).weak().monospace());
+            if files.len() > 1 {
+                let q = quality::describe(&f.path, f.media.as_ref());
+                if let Some(r) = &q.resolution {
+                    ui.label(RichText::new(r).strong()).on_hover_text(q.summary());
+                }
+            }
             ui.add(egui::Label::new(RichText::new(&f.path).monospace().small()).truncate())
                 .on_hover_text(&f.path);
         });
     }
 }
 
-fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail, action: &mut Option<Action>) {
-    ScrollArea::vertical().id_salt(("movie", d.id)).auto_shrink([false, false]).show(ui, |ui| {
-        let meta = meta_line(&[d.year.map(|y| y.to_string()), runtime(d.runtime_min), d.genres.clone(), rating(d.rating)]);
+fn movie_page(
+    ui: &mut egui::Ui,
+    art: &mut Art,
+    d: &MovieDetail,
+    playlists: &[PlaylistRow],
+    scroll_to: Option<f32>,
+    action: &mut Option<Action>,
+) {
+    let mut area = ScrollArea::vertical().id_salt(("movie", d.id)).auto_shrink([false, false]);
+    if let Some(y) = scroll_to {
+        area = area.vertical_scroll_offset(y);
+    }
+    area.show(ui, |ui| {
+        let meta = meta_line(&[d.year.map(|y| y.to_string()), d.certification.clone(), runtime(d.runtime_min), d.genres.clone()]);
         hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
         body(ui, |ui| {
             play_controls(ui, d.files.first().map(|f| f.id), "", d.watch.as_ref(), WatchTarget::Movie(d.id), action);
-            ui.add_space(14.0);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                favorite_button(ui, d.favorite, || Action::Favorite { show: false, id: d.id, favorite: !d.favorite }, action);
+                playlist_menu(ui, d, playlists, action);
+            });
+            scores(ui, d);
+            ui.add_space(12.0);
             if let Some(o) = &d.original_title {
                 ui.label(RichText::new(o).weak());
             }
@@ -1204,6 +1504,9 @@ fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail, action: &mut Op
             if let Some(o) = &d.overview {
                 ui.label(RichText::new(o).size(15.0));
             }
+            movie_facts(ui, d, action);
+            cast_section(ui, d, action);
+            tags_section(ui, d, action);
             files_section(ui, &d.files, action);
             match_note(ui, &d.match_state, d.tmdb_id, action, || Action::Fix {
                 shows: false,
@@ -1212,6 +1515,303 @@ fn movie_page(ui: &mut egui::Ui, art: &mut Art, d: &MovieDetail, action: &mut Op
                 year: d.year,
                 current: d.tmdb_id,
             });
+        });
+    });
+}
+
+fn favorite_button(ui: &mut egui::Ui, favorite: bool, toggle: impl FnOnce() -> Action, action: &mut Option<Action>) {
+    let (text, tip) = if favorite { ("Favorite", "Remove from favorites") } else { ("Add to favorites", "Mark as a favorite") };
+    let mut label = RichText::new(format!("      {text}"));
+    if favorite {
+        label = label.color(HEART_RED);
+    }
+    let resp = ui.add(egui::Button::new(label).min_size(vec2(0.0, 30.0))).on_hover_text(tip);
+    let color = if favorite { HEART_RED } else { ui.visuals().weak_text_color() };
+    heart_shape(ui.painter(), pos2(resp.rect.min.x + 17.0, resp.rect.center().y), 7.0, color);
+    if resp.clicked() {
+        *action = Some(toggle());
+    }
+}
+
+/// "Add to playlist" drop-down: tick to add/remove, or start a new playlist.
+fn playlist_menu(ui: &mut egui::Ui, d: &MovieDetail, playlists: &[PlaylistRow], action: &mut Option<Action>) {
+    let label = match d.playlists.len() {
+        0 => "+  Add to playlist".to_owned(),
+        1 => format!("In playlist: {}", d.playlists[0].1),
+        n => format!("In {n} playlists"),
+    };
+    ui.menu_button(label, |ui| {
+        for p in playlists {
+            let mut inside = d.playlists.iter().any(|(id, _)| *id == p.id);
+            if ui.checkbox(&mut inside, &p.name).clicked() {
+                let cmd = if inside {
+                    ToReader::AddToPlaylist { playlist: p.id, movie: d.id }
+                } else {
+                    ToReader::RemoveFromPlaylist { playlist: p.id, movie: d.id }
+                };
+                *action = Some(Action::Send(cmd));
+            }
+        }
+        if !playlists.is_empty() {
+            ui.separator();
+        }
+        if ui.button("New playlist…").clicked() {
+            *action = Some(Action::NewPlaylist { movie: Some(d.id) });
+            ui.close();
+        }
+        if !d.playlists.is_empty() {
+            ui.separator();
+            for (id, name) in &d.playlists {
+                if ui.button(format!("Open “{name}”")).clicked() {
+                    *action = Some(Action::OpenPlaylist(*id));
+                    ui.close();
+                }
+            }
+        }
+    });
+}
+
+/// TMDB, Rotten Tomatoes, IMDb and Metacritic scores in one row.
+fn scores(ui: &mut egui::Ui, d: &MovieDetail) {
+    let mut any = false;
+    let mut chip = |ui: &mut egui::Ui, value: String, source: &str, color: Color32, tip: &str| {
+        any = true;
+        ui.label(RichText::new(value).strong().size(16.0).color(color)).on_hover_text(tip);
+        ui.label(RichText::new(source).weak());
+        ui.add_space(14.0);
+    };
+    let row = ui.horizontal(|ui| {
+        if let Some(r) = d.rt_score {
+            let (word, color, tip) = if r >= 60 {
+                ("Fresh", Color32::from_rgb(240, 90, 60), "Fresh: at least 60% of critics' reviews are positive")
+            } else {
+                ("Rotten", Color32::from_rgb(120, 190, 80), "Rotten: under 60% of critics' reviews are positive")
+            };
+            chip(ui, format!("{r}% {word}"), "Rotten Tomatoes", color, tip);
+        }
+        if let Some(r) = d.imdb_rating {
+            chip(ui, format!("{r:.1}"), "IMDb", Color32::from_rgb(245, 197, 24), "IMDb user rating out of 10");
+        }
+        if let Some(m) = d.metascore {
+            let color = match m {
+                61.. => Color32::from_rgb(102, 204, 51),
+                40..=60 => Color32::from_rgb(255, 204, 51),
+                _ => Color32::from_rgb(255, 0, 0),
+            };
+            chip(ui, m.to_string(), "Metacritic", color, "Metascore: weighted average of critics' reviews");
+        }
+        if let Some(r) = d.rating {
+            chip(ui, format!("{r:.1}"), "TMDB", Color32::from_rgb(1, 180, 228), "TMDB user rating out of 10");
+        }
+    });
+    if any {
+        row.response.on_hover_text("Rotten Tomatoes, IMDb and Metacritic scores need an OMDb key (Settings > Metadata)");
+    } else {
+        ui.add_space(-row.response.rect.height());
+    }
+}
+
+/// Director / writers / studio / language / quality, as a two-column table.
+fn movie_facts(ui: &mut egui::Ui, d: &MovieDetail, action: &mut Option<Action>) {
+    let quality = d.files.first().map(|f| quality::describe(&f.path, f.media.as_ref())).filter(|q| !q.is_empty());
+    ui.add_space(16.0);
+    egui::Grid::new(("facts", d.id)).num_columns(2).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
+        let key = |ui: &mut egui::Ui, k: &str| {
+            ui.label(RichText::new(k).weak());
+        };
+        let people = |ui: &mut egui::Ui, k: &str, v: &Option<String>, action: &mut Option<Action>| {
+            let Some(v) = v else { return };
+            key(ui, k);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (i, name) in browse::list(Some(v)).enumerate() {
+                    if i > 0 {
+                        ui.label(", ");
+                    }
+                    if ui.link(name).on_hover_text(format!("Movies with {name}")).clicked() {
+                        *action = Some(Action::Browse { tag: None, query: Some(name.to_owned()) });
+                    }
+                }
+            });
+            ui.end_row();
+        };
+        let plain = |ui: &mut egui::Ui, k: &str, v: Option<&str>| {
+            let Some(v) = v.filter(|v| !v.is_empty()) else { return };
+            key(ui, k);
+            ui.add(egui::Label::new(v).wrap());
+            ui.end_row();
+        };
+        let directors = d.directors.as_deref().map(|_| if browse::list(d.directors.as_deref()).count() > 1 { "Directors" } else { "Director" });
+        people(ui, directors.unwrap_or("Director"), &d.directors, action);
+        people(ui, "Writers", &d.writers, action);
+        plain(ui, "Studio", d.studios.as_deref());
+        plain(ui, "Language", d.language.as_deref());
+        plain(ui, "Released", d.release_date.as_deref());
+        plain(ui, "Rated", d.certification.as_deref());
+        plain(ui, "Quality", quality.as_ref().map(quality::Quality::summary).as_deref());
+    });
+}
+
+fn cast_section(ui: &mut egui::Ui, d: &MovieDetail, action: &mut Option<Action>) {
+    if d.cast.is_empty() {
+        return;
+    }
+    ui.add_space(18.0);
+    ui.label(RichText::new("Cast").strong());
+    ui.add_space(4.0);
+    // Two lists side by side (billing order runs down the left one first).
+    let half = d.cast.len().div_ceil(2);
+    ui.columns(2, |cols| {
+        for (col, people) in cols.iter_mut().zip(d.cast.chunks(half)) {
+            for c in people {
+                col.horizontal(|ui| {
+                    if ui.link(&c.name).on_hover_text(format!("Movies with {}", c.name)).clicked() {
+                        *action = Some(Action::Browse { tag: None, query: Some(c.name.clone()) });
+                    }
+                    if let Some(ch) = &c.character {
+                        ui.add(egui::Label::new(RichText::new(ch).weak()).truncate()).on_hover_text(ch);
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn tags_section(ui: &mut egui::Ui, d: &MovieDetail, action: &mut Option<Action>) {
+    if d.keywords.is_none() {
+        return;
+    }
+    ui.add_space(18.0);
+    ui.label(RichText::new("Tags").strong());
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for t in browse::list(d.keywords.as_deref()) {
+            let chip = egui::Button::new(RichText::new(t).small()).corner_radius(10.0);
+            if ui.add(chip).on_hover_text(format!("Movies tagged “{t}”")).clicked() {
+                *action = Some(Action::Browse { tag: Some(t.to_owned()), query: None });
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- playlists
+
+/// Playlist cards (poster of the first movie) plus "New playlist". Returns a clicked id.
+fn playlists_grid(ui: &mut egui::Ui, art: &mut Art, playlists: &[PlaylistRow], action: &mut Option<Action>) -> Option<i64> {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(MARGIN);
+        if ui.button("+  New playlist").clicked() {
+            *action = Some(Action::NewPlaylist { movie: None });
+        }
+        if !playlists.is_empty() {
+            ui.label(RichText::new("Add movies from a movie's page: “Add to playlist”.").weak());
+        }
+    });
+    if playlists.is_empty() {
+        centered(ui, |ui| {
+            ui.label(RichText::new("No playlists yet").size(18.0));
+            ui.label(RichText::new("Make one here, or from any movie's page with “Add to playlist”.").weak());
+        });
+        return None;
+    }
+    grid(ui, art, "playlists", playlists.len(), |i| {
+        let p = &playlists[i];
+        Card {
+            id: p.id,
+            title: &p.name,
+            sub: if p.count == 1 { "1 movie".into() } else { format!("{} movies", p.count) },
+            poster: p.posters.first().map(String::as_str),
+            badge: Badge::None,
+            favorite: false,
+        }
+    })
+}
+
+fn playlist_page(ui: &mut egui::Ui, art: &mut Art, d: &PlaylistDetail, action: &mut Option<Action>) {
+    ScrollArea::vertical().id_salt(("playlist", d.id)).auto_shrink([false, false]).show(ui, |ui| {
+        body(ui, |ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new(&d.name).size(30.0).strong());
+            let minutes: u32 = d.items.iter().filter_map(|i| i.runtime_min).sum();
+            let count = if d.items.len() == 1 { "1 movie".into() } else { format!("{} movies", d.items.len()) };
+            ui.label(RichText::new(meta_line(&[Some(count), runtime(Some(minutes).filter(|&m| m > 0))])).weak());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let files: Vec<i64> = d.items.iter().filter(|i| !i.watched).filter_map(|i| i.file_id).collect();
+                let all: Vec<i64> = d.items.iter().filter_map(|i| i.file_id).collect();
+                let (text, list, tip) = if files.is_empty() || files.len() == all.len() {
+                    ("Play all", all, "Play every movie in order")
+                } else {
+                    ("Play unwatched", files, "Play the movies you haven't watched yet, in order")
+                };
+                let play = egui::Button::new(RichText::new(text).size(16.0).strong().color(Color32::WHITE))
+                    .fill(accent(ui))
+                    .min_size(vec2(110.0, 34.0));
+                if ui.add_enabled(!list.is_empty(), play).on_hover_text(tip).clicked() {
+                    *action = Some(Action::PlayAll(list));
+                }
+                if ui.add(egui::Button::new("Rename…").min_size(vec2(0.0, 34.0))).clicked() {
+                    *action = Some(Action::RenamePlaylist { id: d.id, name: d.name.clone() });
+                }
+                if ui.add(egui::Button::new("Delete…").min_size(vec2(0.0, 34.0))).clicked() {
+                    *action = Some(Action::DeletePlaylist { id: d.id, name: d.name.clone() });
+                }
+            });
+            ui.label(
+                RichText::new("Each movie starts after the one before is watched to the end; stopping early ends the playlist.")
+                    .weak()
+                    .small(),
+            );
+            ui.add_space(14.0);
+            if d.items.is_empty() {
+                ui.label(RichText::new("Empty. Open a movie and use “Add to playlist”.").weak());
+            }
+            let last = d.items.len().saturating_sub(1);
+            for (i, item) in d.items.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{:>2}", i + 1)).weak().monospace());
+                    let size = vec2(48.0, 72.0);
+                    let (rect, poster) = ui.allocate_exact_size(size, Sense::click());
+                    match art.get(item.poster_cache.as_deref(), POSTER_WIDTHS, size.x) {
+                        Some(tex) => paint_cover(ui, &tex, rect, Color32::WHITE),
+                        None => placeholder(ui, rect, ""),
+                    }
+                    if item.watched {
+                        paint_check(ui, pos2(rect.max.x - 9.0, rect.min.y + 9.0), 7.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.add_space(12.0);
+                        let title = ui.add(egui::Label::new(RichText::new(&item.title).strong().size(15.0)).sense(Sense::click()));
+                        if title.clicked() || poster.clicked() {
+                            *action = Some(Action::OpenMovie(item.movie_id));
+                        }
+                        if title.hovered() || poster.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let missing = item.file_id.is_none().then(|| "file missing".to_owned());
+                        ui.label(RichText::new(meta_line(&[item.year.map(|y| y.to_string()), runtime(item.runtime_min), missing])).weak());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mv = |to: usize| Action::Send(ToReader::MoveInPlaylist { playlist: d.id, movie: item.movie_id, to });
+                        if ui.button("Remove").clicked() {
+                            *action = Some(Action::Send(ToReader::RemoveFromPlaylist { playlist: d.id, movie: item.movie_id }));
+                        }
+                        if ui.add_enabled(i < last, egui::Button::new("Down")).on_hover_text("Move down").clicked() {
+                            *action = Some(mv(i + 1));
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("Up")).on_hover_text("Move up").clicked() {
+                            *action = Some(mv(i - 1));
+                        }
+                        if let Some(file_id) = item.file_id
+                            && ui.button("Play").clicked()
+                        {
+                            *action = Some(Action::Play { file_id, from_start: false });
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
         });
     });
 }
@@ -1246,6 +1846,8 @@ fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usiz
                 );
                 ui.add_space(14.0);
             }
+            favorite_button(ui, d.favorite, || Action::Favorite { show: true, id: d.id, favorite: !d.favorite }, action);
+            ui.add_space(10.0);
             if let Some(o) = &d.original_title {
                 ui.label(RichText::new(o).weak());
             }

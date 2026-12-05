@@ -3,7 +3,8 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::queries::{find_or_create_episode, find_or_create_season, now};
+use super::queries::{find_or_create_episode, find_or_create_season, format_cast, now};
+use crate::model::CastMember;
 use crate::Result;
 use crate::parse::clean::sort_key;
 
@@ -18,6 +19,10 @@ pub struct MovieJob {
     pub imdb_id: Option<String>,
     pub local_poster: Option<String>,
     pub local_fanart: Option<String>,
+    /// Already matched: only the newer details (credits, ratings…) are missing.
+    pub matched: bool,
+    /// Matched, but credits / certification / keywords were never fetched.
+    pub needs_details: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,15 +40,22 @@ pub struct ShowJob {
     pub seasons: Vec<(u32, Vec<u32>)>,
 }
 
-/// Unmatched movies that have at least one present file (and failed ones if asked).
-pub fn pending_movies(conn: &Connection, retry_failed: bool) -> Result<Vec<MovieJob>> {
+/// Movies that need the network and have at least one present file: unmatched
+/// ones (and failed ones if asked), and matched ones still missing the details
+/// added later (credits, certification, keywords) or, with an OMDb key
+/// (`ratings`), their Rotten Tomatoes / IMDb / Metacritic scores.
+pub fn pending_movies(conn: &Connection, retry_failed: bool, ratings: bool) -> Result<Vec<MovieJob>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path FROM movies m
-         WHERE (match_state = 'unmatched' OR (?1 AND match_state = 'failed'))
+        "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path,
+                match_state IN ('matched', 'manual'), details_fetched_at IS NULL FROM movies m
+         WHERE (match_state = 'unmatched' OR (?1 AND match_state = 'failed')
+                OR (match_state IN ('matched', 'manual') AND tmdb_id IS NOT NULL
+                    AND (details_fetched_at IS NULL
+                         OR (?2 AND ratings_fetched_at IS NULL AND imdb_id IS NOT NULL))))
            AND EXISTS (SELECT 1 FROM files f WHERE f.movie_id = m.id AND f.missing = 0)
          ORDER BY sort_title",
     )?;
-    let rows = stmt.query_map([retry_failed], |r| {
+    let rows = stmt.query_map(params![retry_failed, ratings], |r| {
         Ok(MovieJob {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -52,6 +64,8 @@ pub fn pending_movies(conn: &Connection, retry_failed: bool) -> Result<Vec<Movie
             imdb_id: r.get(4)?,
             local_poster: r.get(5)?,
             local_fanart: r.get(6)?,
+            matched: r.get(7)?,
+            needs_details: r.get(8)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -161,6 +175,8 @@ pub fn movie_job(conn: &Connection, id: i64) -> Result<Option<MovieJob>> {
                     imdb_id: r.get(4)?,
                     local_poster: r.get(5)?,
                     local_fanart: r.get(6)?,
+                    matched: false,
+                    needs_details: true,
                 })
             },
         )
@@ -230,6 +246,27 @@ pub struct MovieMeta {
     pub imdb_id: Option<String>,
     pub tmdb_poster: Option<String>,
     pub tmdb_fanart: Option<String>,
+    /// "PG-13" (for the configured country).
+    pub certification: Option<String>,
+    pub directors: Option<String>,
+    pub writers: Option<String>,
+    pub studios: Option<String>,
+    pub cast: Vec<CastMember>,
+    pub language: Option<String>,
+    pub keywords: Option<String>,
+    /// From OMDb. None = not asked (no key, or a network error: ask again next time);
+    /// Some with all fields None = asked, OMDb has nothing.
+    pub ratings: Option<MovieRatings>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MovieRatings {
+    /// Rotten Tomatoes Tomatometer, percent.
+    pub rt_score: Option<u8>,
+    pub imdb_rating: Option<f64>,
+    pub metascore: Option<u8>,
+    /// MPAA rating as OMDb has it; used when TMDB has no certification.
+    pub rated: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -298,7 +335,9 @@ pub fn apply_movie_match(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCac
             tmdb_poster = ?14, tmdb_fanart = ?15,
             poster_cache = COALESCE(?16, poster_cache), fanart_cache = COALESCE(?17, fanart_cache),
             match_state = CASE WHEN match_state = 'manual' THEN 'manual' ELSE 'matched' END,
-            match_attempted_at = ?18, match_error = NULL
+            match_attempted_at = ?18, match_error = NULL,
+            certification = ?19, directors = ?20, writers = ?21, studios = ?22, cast_list = ?23,
+            language = ?24, keywords = ?25, details_fetched_at = ?18
          WHERE id = ?1",
         params![
             target,
@@ -318,10 +357,31 @@ pub fn apply_movie_match(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCac
             m.tmdb_fanart,
             art.poster,
             art.fanart,
-            now()
+            now(),
+            m.certification,
+            m.directors,
+            m.writers,
+            m.studios,
+            format_cast(&m.cast),
+            m.language,
+            m.keywords
         ],
     )?;
+    if let Some(r) = &m.ratings {
+        apply_movie_ratings(conn, target, r)?;
+    }
     Ok(target)
+}
+
+/// OMDb scores (asked once per movie; an empty answer is remembered too).
+pub fn apply_movie_ratings(conn: &Connection, id: i64, r: &MovieRatings) -> Result<()> {
+    conn.execute(
+        "UPDATE movies SET rt_score = ?2, imdb_rating = ?3, metascore = ?4, ratings_fetched_at = ?5,
+            certification = COALESCE(certification, ?6)
+         WHERE id = ?1",
+        params![id, r.rt_score, r.imdb_rating, r.metascore, now(), r.rated],
+    )?;
+    Ok(())
 }
 
 /// `state` is 'failed' (nothing matched: don't retry automatically) or
@@ -448,7 +508,9 @@ pub fn apply_show_match(
 pub fn rematch_movie(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCache) -> Result<i64> {
     conn.execute(
         "UPDATE movies SET tmdb_id = NULL, poster_cache = NULL, fanart_cache = NULL,
-            tagline = NULL, original_title = NULL, match_state = 'manual'
+            tagline = NULL, original_title = NULL, match_state = 'manual',
+            imdb_id = NULL, certification = NULL, rt_score = NULL, imdb_rating = NULL, metascore = NULL,
+            ratings_fetched_at = NULL
          WHERE id = ?1",
         [id],
     )?;
@@ -495,6 +557,11 @@ pub fn rematch_show(
 /// If both have watch state, `into`'s wins.
 pub fn merge_movie(conn: &Connection, from: i64, into: i64) -> Result<()> {
     conn.execute("UPDATE files SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
+    conn.execute("UPDATE OR IGNORE playlist_items SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
+    conn.execute(
+        "UPDATE movies SET favorite = MAX(favorite, (SELECT favorite FROM movies WHERE id = ?1)) WHERE id = ?2",
+        [from, into],
+    )?;
     conn.execute("UPDATE OR IGNORE watch_state SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
     conn.execute(
         "UPDATE movies SET
@@ -533,6 +600,10 @@ pub fn merge_show(conn: &Connection, from: i64, into: i64) -> Result<()> {
         [from, into],
     )?;
     // Cascades remove the old seasons/episodes and any links that were duplicates.
+    conn.execute(
+        "UPDATE shows SET favorite = MAX(favorite, (SELECT favorite FROM shows WHERE id = ?1)) WHERE id = ?2",
+        [from, into],
+    )?;
     conn.execute("DELETE FROM shows WHERE id = ?1", [from])?;
     Ok(())
 }
@@ -589,7 +660,7 @@ mod tests {
         queries::upsert_file(&conn, "/m/b.mkv", 1, 1, "/m", Some(b)).unwrap();
         conn.execute("INSERT INTO watch_state (movie_id, position_s) VALUES (?1, 42)", [b]).unwrap();
 
-        assert_eq!(pending_movies(&conn, false).unwrap().len(), 2);
+        assert_eq!(pending_movies(&conn, false, false).unwrap().len(), 2);
         let meta = MovieMeta { tmdb_id: 807, title: "Se7en".into(), year: Some(1995), ..Default::default() };
         assert_eq!(apply_movie_match(&conn, a, &meta, &ArtCache::default()).unwrap(), a);
         assert_eq!(apply_movie_match(&conn, b, &meta, &ArtCache::default()).unwrap(), a);
@@ -597,12 +668,77 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM movies"), 1);
         assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM files WHERE movie_id = {a}")), 2);
         assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM watch_state WHERE movie_id = {a}")), 1);
-        assert!(pending_movies(&conn, false).unwrap().is_empty());
+        assert!(pending_movies(&conn, false, false).unwrap().is_empty());
 
         let d = queries::movie_detail(&conn, a).unwrap().unwrap();
         assert_eq!(d.tmdb_id, Some(807));
         assert_eq!(d.files.len(), 2);
         assert!(queries::movie_detail(&conn, 9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn movie_details_backfill_ratings_favorites_playlists() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let rec = |t: &str| MovieRecord { title: t.into(), year: Some(1995), ..Default::default() };
+        let heat = queries::find_or_create_movie(&conn, &rec("Heat")).unwrap();
+        let dup = queries::find_or_create_movie(&conn, &rec("Heat 1995")).unwrap();
+        queries::upsert_file(&conn, "/m/heat.mkv", 1, 1, "/m", Some(heat)).unwrap();
+        queries::upsert_file(&conn, "/m/heat2.mkv", 1, 1, "/m", Some(dup)).unwrap();
+
+        // Matched before credits existed: queued once for details, not re-matched.
+        let mut meta = MovieMeta { tmdb_id: 949, title: "Heat".into(), imdb_id: Some("tt0113277".into()), ..Default::default() };
+        apply_movie_match(&conn, heat, &meta, &ArtCache::default()).unwrap();
+        conn.execute("UPDATE movies SET details_fetched_at = NULL", []).unwrap();
+        let jobs = pending_movies(&conn, false, false).unwrap();
+        let job = jobs.iter().find(|j| j.id == heat).unwrap();
+        assert!(job.matched && job.needs_details);
+
+        meta.certification = Some("R".into());
+        meta.directors = Some("Michael Mann".into());
+        meta.cast = vec![
+            CastMember { name: "Al Pacino".into(), character: Some("Lt. Vincent Hanna".into()) },
+            CastMember { name: "Robert De Niro".into(), character: None },
+        ];
+        meta.keywords = Some("heist, los angeles".into());
+        apply_movie_match(&conn, heat, &meta, &ArtCache::default()).unwrap();
+        assert!(pending_movies(&conn, false, false).unwrap().iter().all(|j| j.id != heat));
+
+        // With an OMDb key the scores are still missing; that job needs no TMDB details.
+        let jobs = pending_movies(&conn, false, true).unwrap();
+        let job = jobs.iter().find(|j| j.id == heat).unwrap();
+        assert!(job.matched && !job.needs_details);
+        let r = MovieRatings { rt_score: Some(88), imdb_rating: Some(8.3), metascore: Some(76), rated: Some("PG".into()) };
+        apply_movie_ratings(&conn, heat, &r).unwrap();
+        assert!(pending_movies(&conn, false, true).unwrap().iter().all(|j| j.id != heat));
+
+        queries::set_favorite(&conn, false, dup, true).unwrap();
+        let pl = queries::create_playlist(&conn, "  Crime night ").unwrap();
+        queries::add_to_playlist(&conn, pl, dup).unwrap();
+        queries::add_to_playlist(&conn, pl, dup).unwrap(); // no duplicates
+        assert!(queries::create_playlist(&conn, "   ").is_err());
+
+        // The duplicate row merges into Heat: favorite and playlist membership come along.
+        apply_movie_match(&conn, dup, &meta, &ArtCache::default()).unwrap();
+        let d = queries::movie_detail(&conn, heat).unwrap().unwrap();
+        assert_eq!(d.certification.as_deref(), Some("R"), "TMDB certification beats OMDb's");
+        assert_eq!(d.rt_score, Some(88));
+        assert_eq!(d.cast, meta.cast);
+        assert!(d.favorite);
+        assert_eq!(d.playlists, vec![(pl, "Crime night".to_owned())]);
+        let row = queries::list_movies(&conn).unwrap().into_iter().find(|m| m.id == heat).unwrap();
+        assert_eq!(row.people.as_deref(), Some("Michael Mann, Al Pacino, Robert De Niro"));
+
+        let other = queries::find_or_create_movie(&conn, &rec("Ronin")).unwrap();
+        queries::add_to_playlist(&conn, pl, other).unwrap();
+        queries::move_in_playlist(&conn, pl, other, 0).unwrap();
+        let p = queries::playlist_detail(&conn, pl).unwrap().unwrap();
+        assert_eq!(p.items.iter().map(|i| i.movie_id).collect::<Vec<_>>(), vec![other, heat]);
+        assert_eq!(p.items[0].file_id, None, "Ronin has no file");
+        queries::remove_from_playlist(&conn, pl, other).unwrap();
+        assert_eq!(queries::list_playlists(&conn).unwrap()[0].count, 1);
+        queries::delete_playlist(&conn, pl).unwrap();
+        assert!(queries::list_playlists(&conn).unwrap().is_empty());
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM movies WHERE title = 'Heat'"), 1, "movies stay");
     }
 
     #[test]
@@ -618,7 +754,7 @@ mod tests {
         assert_eq!(rematch_movie(&conn, id, &right, &ArtCache::default()).unwrap(), id);
         let d = queries::movie_detail(&conn, id).unwrap().unwrap();
         assert_eq!((d.tmdb_id, d.match_state.as_str(), d.poster_cache, d.tagline), (Some(949), "manual", None, None));
-        assert!(pending_movies(&conn, true).unwrap().is_empty(), "manual matches are never auto-matched");
+        assert!(pending_movies(&conn, true, false).unwrap().is_empty(), "manual matches are never auto-matched");
 
         // Fixing another row to the same TMDB id merges into the existing one.
         let dup = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat 4K".into(), ..Default::default() }).unwrap();
@@ -665,8 +801,8 @@ mod tests {
         let id = queries::find_or_create_movie(&conn, &MovieRecord { title: "zzz".into(), ..Default::default() }).unwrap();
         queries::upsert_file(&conn, "/m/z.mkv", 1, 1, "/m", Some(id)).unwrap();
         record_movie_failure(&conn, id, "failed", "no match", &ArtCache::default()).unwrap();
-        assert!(pending_movies(&conn, false).unwrap().is_empty());
-        assert_eq!(pending_movies(&conn, true).unwrap().len(), 1);
+        assert!(pending_movies(&conn, false, false).unwrap().is_empty());
+        assert_eq!(pending_movies(&conn, true, false).unwrap().len(), 1);
     }
 
     #[test]

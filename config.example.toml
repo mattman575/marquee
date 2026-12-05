@@ -3,6 +3,10 @@
 # TMDB v3 API key (or v4 read token). The TMDB_API_KEY environment variable overrides this.
 tmdb_api_key = ""
 
+# Optional OMDb key (free at https://www.omdbapi.com/apikey.aspx) for Rotten Tomatoes,
+# IMDb and Metacritic scores on movie pages.
+# omdb_api_key = ""
+
 # TMDB metadata language, max concurrent requests, and whether to cache episode stills.
 # language = "en-US"
 # tmdb_concurrency = 8

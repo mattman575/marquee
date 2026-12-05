@@ -70,7 +70,18 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
 ## Metadata rules
 
 - The network is only used for unmatched movies/shows, episodes without metadata,
-  and explicit `refresh`. Matched movies are never re-fetched.
+  and explicit `refresh`. Matched movies are fetched once more only if a newer
+  version adds fields (credits etc.), and once for OMDb scores if a key is set.
+- Movie details come in one TMDB request (`append_to_response=credits,release_dates,keywords`):
+  age rating for the language's country (else US), directors, writers, studios,
+  top 20 cast, original language, and keywords (shown as tags).
+- Rotten Tomatoes, IMDb and Metacritic scores come from OMDb (TMDB doesn't have
+  them): set `omdb_api_key` (free key, 1,000 requests a day). One request per movie,
+  once. A refused key or quota stops OMDb for the rest of that sync.
+- Quality: the first time a movie page opens, `ffprobe` (from ffmpeg) reads each
+  file's resolution, HDR, video and audio codec and channels, stored per file. The
+  release name ("BluRay", "WEB-DL", "Atmos"…) fills in the source and anything
+  ffprobe can't say, or everything if ffprobe isn't installed.
 - Lookup order: tmdb id (from `.nfo` or a `[tmdbid-N]` folder tag) → IMDb id via
   `/find` → title search (with year, then without), scored on normalized title
   and year. No confident match → `failed` (retried only with `--retry-failed`);
@@ -144,8 +155,15 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
 - **Search / filter**: `/` or Ctrl+F focuses search; Esc clears it. Matches word
   prefixes of the title, original title and year, ignoring case, punctuation and
   accents ("leon" finds "Léon"). Filters: unwatched / in progress / watched /
-  unmatched, genre; sort by title, newest, recently added, rating. Everything runs
-  in memory on the loaded rows, so it never touches the DB.
+  favorites / unmatched, genre, age rating, a tag (click one on a movie page); sort
+  by title, newest, recently added, rating, Rotten Tomatoes. Search also matches
+  directors and the main cast; clicking a name on a movie page searches for it.
+  Everything runs in memory on the loaded rows, so it never touches the DB.
+- **Favorites**: the heart button on a movie or show page; favorites get a heart on
+  their poster and a filter of their own.
+- **Playlists** (movies): "Add to playlist" on a movie page, or the Playlists tab.
+  Reorder, rename, delete; "Play all" plays them in order, starting each movie only
+  if the one before was watched to the end, so stopping early ends the playlist.
 
 ## Embedded player
 

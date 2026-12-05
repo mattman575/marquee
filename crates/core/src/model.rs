@@ -28,6 +28,13 @@ pub struct MovieRow {
     pub rating: Option<f64>,
     /// Newest file's `added_at` (unix seconds).
     pub added_at: i64,
+    pub favorite: bool,
+    pub certification: Option<String>,
+    /// ", "-joined TMDB keywords.
+    pub keywords: Option<String>,
+    /// Directors and top-billed cast, ", "-joined (for search).
+    pub people: Option<String>,
+    pub rt_score: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +56,7 @@ pub struct ShowRow {
     pub rating: Option<f64>,
     /// Newest episode file's `added_at` (unix seconds).
     pub added_at: i64,
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +86,43 @@ pub struct FileRow {
     pub id: i64,
     pub path: String,
     pub size: i64,
+    /// What ffprobe found (None until the file has been probed).
+    pub media: Option<crate::quality::MediaInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastMember {
+    pub name: String,
+    pub character: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistRow {
+    pub id: i64,
+    pub name: String,
+    pub count: i64,
+    /// Posters of the first few movies, for a collage.
+    pub posters: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistDetail {
+    pub id: i64,
+    pub name: String,
+    /// Movies in playlist order.
+    pub items: Vec<PlaylistItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistItem {
+    pub movie_id: i64,
+    pub title: String,
+    pub year: Option<u16>,
+    pub runtime_min: Option<u32>,
+    pub poster_cache: Option<String>,
+    /// Largest present file (None if every file is missing).
+    pub file_id: Option<i64>,
+    pub watched: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +143,20 @@ pub struct MovieDetail {
     pub fanart_cache: Option<String>,
     pub files: Vec<FileRow>,
     pub watch: Option<WatchState>,
+    pub certification: Option<String>,
+    pub directors: Option<String>,
+    pub writers: Option<String>,
+    pub studios: Option<String>,
+    pub cast: Vec<CastMember>,
+    pub language: Option<String>,
+    pub keywords: Option<String>,
+    pub imdb_id: Option<String>,
+    pub rt_score: Option<u8>,
+    pub imdb_rating: Option<f64>,
+    pub metascore: Option<u8>,
+    pub favorite: bool,
+    /// Playlists this movie is in: (id, name).
+    pub playlists: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +175,7 @@ pub struct ShowDetail {
     pub poster_cache: Option<String>,
     pub fanart_cache: Option<String>,
     pub seasons: Vec<SeasonDetail>,
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone)]

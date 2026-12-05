@@ -1539,6 +1539,7 @@ dependencies = [
  "marquee-core",
  "reqwest",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

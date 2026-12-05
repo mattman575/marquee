@@ -114,6 +114,84 @@ pub struct MovieDetails {
     pub imdb_id: Option<String>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    pub original_language: Option<String>,
+    #[serde(default)]
+    pub spoken_languages: Vec<SpokenLanguage>,
+    #[serde(default)]
+    pub production_companies: Vec<Company>,
+    // Appended sub-requests (`append_to_response`); absent from search lookups.
+    pub credits: Option<Credits>,
+    pub release_dates: Option<ReleaseDates>,
+    pub keywords: Option<Keywords>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpokenLanguage {
+    pub iso_639_1: String,
+    pub english_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Company {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Credits {
+    #[serde(default)]
+    pub cast: Vec<CastCredit>,
+    #[serde(default)]
+    pub crew: Vec<CrewCredit>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CastCredit {
+    pub name: String,
+    pub character: Option<String>,
+    #[serde(default)]
+    pub order: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CrewCredit {
+    pub name: String,
+    #[serde(default)]
+    pub job: String,
+    #[serde(default)]
+    pub department: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReleaseDates {
+    #[serde(default)]
+    pub results: Vec<CountryReleases>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CountryReleases {
+    pub iso_3166_1: String,
+    #[serde(default)]
+    pub release_dates: Vec<Release>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Release {
+    #[serde(default)]
+    pub certification: String,
+    /// 1 premiere, 2 limited theatrical, 3 theatrical, 4 digital, 5 physical, 6 TV.
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Keywords {
+    #[serde(default)]
+    pub keywords: Vec<Keyword>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Keyword {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -257,8 +335,9 @@ impl Tmdb {
         Ok((r.movie_results.first().map(|m| m.id), r.tv_results.first().map(|t| t.id)))
     }
 
+    /// Details plus credits, certifications and keywords, in one request.
     pub async fn movie(&self, id: u32) -> Result<MovieDetails, TmdbError> {
-        self.get(&format!("/movie/{id}"), &[]).await
+        self.get(&format!("/movie/{id}"), &[("append_to_response", "credits,release_dates,keywords".into())]).await
     }
 
     pub async fn tv(&self, id: u32) -> Result<TvDetails, TmdbError> {
