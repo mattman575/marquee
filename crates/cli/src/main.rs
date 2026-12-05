@@ -6,8 +6,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use marquee_core::config::{self, Config};
-use marquee_core::db::{self, queries};
+use marquee_core::db::{self, matching, queries};
+use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
+use marquee_meta::{Ctx, Event, Outcome, Summary};
 
 const USAGE: &str = "\
 marquee — local media library
@@ -17,7 +19,11 @@ USAGE:
 
 COMMANDS:
     scan                       Scan library folders and update the database
-    list [movies|shows|episodes|unknown]
+    match [--retry-failed]     Fetch TMDB metadata + artwork for unmatched items and new episodes
+    sync                       scan, then match
+    refresh [TITLE] [--all]    Re-fetch matched shows: ongoing ones by default, all with --all,
+                               or those whose title contains TITLE (movies never refresh)
+    list [movies|shows|episodes|unknown|unmatched]
                                Print the library from the database (default: movies + shows)
     stats                      Library counts
     paths                      Show config / database / cache locations
@@ -70,6 +76,80 @@ fn load_config(args: &Args) -> Result<(Config, PathBuf)> {
     Ok((cfg, path))
 }
 
+fn print_event(e: &Event) {
+    let (kind, title, y, outcome) = match e {
+        Event::Planned { movies, shows } => {
+            if movies + shows == 0 {
+                println!("nothing to match");
+            } else {
+                println!("matching {movies} movie(s), {shows} show(s)…");
+            }
+            return;
+        }
+        Event::Movie { title, year, outcome } => ("movie", title, *year, outcome),
+        Event::Show { title, year, outcome } => ("show ", title, *year, outcome),
+    };
+    let what = format!("{title}{}", year(y));
+    match outcome {
+        Outcome::Matched { tmdb_id, title, year: matched_year } => {
+            println!("  ✓ {kind} {what} → {title}{} [tmdb {tmdb_id}]", year(*matched_year))
+        }
+        Outcome::Updated { episodes } => println!("  ↻ {kind} {what}: {episodes} episode(s) updated"),
+        Outcome::NotFound => println!("  ✗ {kind} {what}: no confident match (see `list unmatched`)"),
+        Outcome::Error(err) => println!("  ! {kind} {what}: {err} (will retry next run)"),
+    }
+}
+
+fn print_summary(s: &Summary, t: Instant) {
+    println!(
+        "{} matched, {} updated, {} not found, {} errors in {:.1?}",
+        s.matched,
+        s.updated,
+        s.not_found,
+        s.errors,
+        t.elapsed()
+    );
+}
+
+fn run_match(conn: &mut Connection, cfg: &Config, retry_failed: bool) -> Result<()> {
+    let ctx = Ctx::from_config(cfg)?;
+    let t = Instant::now();
+    let summary = marquee_meta::block_on(marquee_meta::match_pending(conn, &ctx, retry_failed, print_event))?;
+    print_summary(&summary, t);
+    Ok(())
+}
+
+fn run_scan(conn: &mut Connection, cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
+    if cfg.libraries.is_empty() {
+        bail!("no [[library]] entries in {}", cfg_path.display());
+    }
+    let t = Instant::now();
+    let report = scanner::scan(conn, cfg)?;
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    for l in &report.libraries {
+        if l.skipped.is_some() {
+            println!("{}: skipped", l.root.display());
+            continue;
+        }
+        println!(
+            "{} [{}]: {} files — {} new, {} changed, {} unchanged, {} missing, {} restored, {} unrecognized",
+            l.root.display(),
+            l.kind.map_or("?", |k| k.as_str()),
+            l.found,
+            l.added,
+            l.updated,
+            l.unchanged,
+            l.missing,
+            l.restored,
+            l.unknown
+        );
+    }
+    println!("scan finished in {:.2?}", t.elapsed());
+    Ok(())
+}
+
 fn year(y: Option<u16>) -> String {
     y.map(|y| format!(" ({y})")).unwrap_or_default()
 }
@@ -100,40 +180,34 @@ fn run() -> Result<()> {
             println!("cache:  {}", config::project_dirs()?.cache_dir().display());
         }
         "scan" => {
-            if cfg.libraries.is_empty() {
-                bail!("no [[library]] entries in {}", cfg_path.display());
-            }
             let mut conn = db::open(&db_path)?;
+            run_scan(&mut conn, &cfg, &cfg_path)?;
+        }
+        "match" => {
+            let retry = args.rest.iter().any(|a| a == "--retry-failed");
+            let mut conn = db::open(&db_path)?;
+            run_match(&mut conn, &cfg, retry)?;
+        }
+        "sync" => {
+            let mut conn = db::open(&db_path)?;
+            run_scan(&mut conn, &cfg, &cfg_path)?;
+            run_match(&mut conn, &cfg, false)?;
+        }
+        "refresh" => {
+            let all = args.rest.iter().any(|a| a == "--all");
+            let filter = args.rest.iter().find(|a| !a.starts_with("--")).map(String::as_str);
+            let mut conn = db::open(&db_path)?;
+            let ctx = Ctx::from_config(&cfg)?;
             let t = Instant::now();
-            let report = scanner::scan(&mut conn, &cfg)?;
-            for w in &report.warnings {
-                eprintln!("warning: {w}");
-            }
-            for l in &report.libraries {
-                if l.skipped.is_some() {
-                    println!("{}: skipped", l.root.display());
-                    continue;
-                }
-                println!(
-                    "{} [{}]: {} files — {} new, {} changed, {} unchanged, {} missing, {} restored, {} unrecognized",
-                    l.root.display(),
-                    l.kind.map_or("?", |k| k.as_str()),
-                    l.found,
-                    l.added,
-                    l.updated,
-                    l.unchanged,
-                    l.missing,
-                    l.restored,
-                    l.unknown
-                );
-            }
-            println!("scan finished in {:.2?}", t.elapsed());
+            let summary =
+                marquee_meta::block_on(marquee_meta::refresh_shows(&mut conn, &ctx, filter, all, print_event))?;
+            print_summary(&summary, t);
         }
         "list" => {
             let conn = db::open(&db_path)?;
             let what = args.rest.first().map(String::as_str).unwrap_or("all");
             match what {
-                "movies" | "all" | "shows" | "episodes" | "unknown" => {}
+                "movies" | "all" | "shows" | "episodes" | "unknown" | "unmatched" => {}
                 other => bail!("unknown list target '{other}'\n\n{USAGE}"),
             }
             if matches!(what, "movies" | "all") {
@@ -167,6 +241,14 @@ fn run() -> Result<()> {
                             println!("      S{:02}E{:02}{}", e.season, e.episode, title);
                         }
                     }
+                }
+            }
+            if what == "unmatched" {
+                let rows = matching::list_unmatched(&conn)?;
+                println!("Unmatched ({})", rows.len());
+                for r in rows {
+                    let err = r.error.map(|e| format!("  — {e}")).unwrap_or_default();
+                    println!("  [{}] {}{}  ({}){}", r.kind, r.title, year(r.year), r.state, err);
                 }
             }
             if what == "unknown" {

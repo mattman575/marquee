@@ -1,0 +1,11 @@
+//! marquee-meta: TMDB matching and the local image cache.
+//!
+//! Network is only used for rows the DB marks as needing it (unmatched movies/shows,
+//! episodes without metadata) or on an explicit show refresh.
+
+pub mod art;
+pub mod score;
+pub mod sync;
+pub mod tmdb;
+
+pub use sync::{Ctx, Event, Outcome, Summary, block_on, match_pending, refresh_shows};

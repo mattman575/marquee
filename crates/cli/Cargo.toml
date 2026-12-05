@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 marquee-core = { path = "../core" }
+marquee-meta = { version = "0.1.0", path = "../meta" }

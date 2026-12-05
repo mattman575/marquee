@@ -11,7 +11,7 @@ new/unmatched items; a background scan diffs disk vs DB.
 ## Status
 
 - [x] M1 — workspace, config, scanner, filename parser, SQLite schema, CLI
-- [ ] M2 — TMDB matching + image cache
+- [x] M2 — TMDB matching + image cache
 - [ ] M3 — egui poster grid + detail view
 - [ ] M4 — mpv launch + resume tracking
 - [ ] M5 — file watcher, fix match, search/filter
@@ -22,9 +22,14 @@ new/unmatched items; a background scan diffs disk vs DB.
 ```sh
 cargo build --release
 ./target/release/marquee scan          # first run writes ~/.config/marquee/config.toml
+./target/release/marquee match         # TMDB metadata + artwork for new/unmatched items only
+./target/release/marquee sync          # scan + match
+./target/release/marquee refresh       # re-fetch ongoing shows (or: refresh "Title", refresh --all)
+./target/release/marquee match --retry-failed
 ./target/release/marquee list          # movies + shows (DB only, no disk walk)
 ./target/release/marquee list episodes
 ./target/release/marquee list unknown  # files the parser couldn't identify
+./target/release/marquee list unmatched # items TMDB matching couldn't resolve
 ./target/release/marquee stats
 ```
 
@@ -33,7 +38,9 @@ See `config.example.toml` for the config format.
 ## Layout
 
 ```
-crates/core   library: config, db (schema + migrations + queries), parse, sidecar, scanner
+crates/core   sync library: config, db (schema + migrations + queries), parse, sidecar,
+              scanner, image-cache layout
+crates/meta   TMDB client, match scoring, image download/resize, async orchestration
 crates/cli    `marquee` binary
 ```
 
@@ -47,3 +54,19 @@ crates/cli    `marquee` binary
   missing, or whose walk finds zero files, is skipped with a warning instead.
 - `.nfo` (`<stem>.nfo`, `movie.nfo`, `tvshow.nfo`) and local `poster`/`fanart`
   images take priority over filename parsing.
+
+## Metadata rules
+
+- The network is only used for unmatched movies/shows, episodes without metadata,
+  and explicit `refresh`. Matched movies are never re-fetched.
+- Lookup order: tmdb id (from `.nfo` or a `[tmdbid-N]` folder tag) → IMDb id via
+  `/find` → title search (with year, then without), scored on normalized title
+  and year. No confident match → `failed` (retried only with `--retry-failed`);
+  network errors leave the item `unmatched` for the next run.
+- Rows that resolve to the same tmdb id are merged (files and watch state move).
+- Requests are semaphore-limited (`tmdb_concurrency`, default 8) and retried on
+  429/5xx/network errors with exponential backoff (honours `Retry-After`).
+- Images: local `poster`/`fanart` sidecars win over TMDB art. Everything is
+  resized once into `~/.cache/marquee/images/{stem}_{width}.webp` (lossy, q82):
+  posters 200/400/780, fanart 640/1280, season posters 200/400, stills 300.
+  The DB stores the stem, not blobs.

@@ -101,9 +101,8 @@ pub struct MovieRecord {
 /// Find the movie row for `rec` or create one.
 ///
 /// Lookup order: tmdb_id, then (normalized title, year) — so two versions of the
-/// same unmatched movie share one row.
-// TODO(M2): after TMDB matching, merge rows that resolve to the same tmdb_id
-// (re-point files.movie_id and watch_state, then delete the duplicate).
+/// same unmatched movie share one row. Rows that still end up separate but resolve
+/// to the same tmdb_id are merged by `matching::apply_movie_match`.
 pub fn find_or_create_movie(conn: &Connection, rec: &MovieRecord) -> Result<i64> {
     let norm = normalize(&rec.title);
     let year = rec.year.map(i64::from);
@@ -278,14 +277,15 @@ pub fn find_or_create_episode(
 }
 
 /// Remove rows left behind when files were re-identified (e.g. renamed). Only
-/// touches rows with no files, no watch state and no fetched metadata.
+/// touches rows with no files and no watch state; movies/shows also need to be
+/// unmatched (episode metadata is cheap to re-fetch).
 pub fn prune_orphans(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DELETE FROM movies WHERE match_state = 'unmatched'
             AND NOT EXISTS (SELECT 1 FROM files f WHERE f.movie_id = movies.id)
             AND NOT EXISTS (SELECT 1 FROM watch_state w WHERE w.movie_id = movies.id);
-         DELETE FROM episodes WHERE overview IS NULL
-            AND NOT EXISTS (SELECT 1 FROM file_episodes fe WHERE fe.episode_id = episodes.id)
+         DELETE FROM episodes WHERE
+            NOT EXISTS (SELECT 1 FROM file_episodes fe WHERE fe.episode_id = episodes.id)
             AND NOT EXISTS (SELECT 1 FROM watch_state w WHERE w.episode_id = episodes.id);
          DELETE FROM seasons
             WHERE NOT EXISTS (SELECT 1 FROM episodes e WHERE e.season_id = seasons.id);
@@ -397,8 +397,8 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
             (SELECT COUNT(*) FROM files WHERE missing = 1),
             (SELECT COUNT(*) FROM files f WHERE missing = 0 AND movie_id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM file_episodes fe WHERE fe.file_id = f.id)),
-            (SELECT COUNT(*) FROM movies WHERE match_state = 'unmatched'),
-            (SELECT COUNT(*) FROM shows WHERE match_state = 'unmatched')",
+            (SELECT COUNT(*) FROM movies WHERE match_state IN ('unmatched', 'failed')),
+            (SELECT COUNT(*) FROM shows WHERE match_state IN ('unmatched', 'failed'))",
         [],
         |r| {
             Ok(Stats {

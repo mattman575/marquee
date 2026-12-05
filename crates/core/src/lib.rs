@@ -5,9 +5,11 @@
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod images;
 pub mod model;
 pub mod parse;
 pub mod scanner;
 pub mod sidecar;
 
 pub use error::{Error, Result};
+pub use rusqlite;

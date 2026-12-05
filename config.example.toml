@@ -3,6 +3,11 @@
 # TMDB v3 API key (or v4 read token). The TMDB_API_KEY environment variable overrides this.
 tmdb_api_key = ""
 
+# TMDB metadata language, max concurrent requests, and whether to cache episode stills.
+# language = "en-US"
+# tmdb_concurrency = 8
+# download_stills = true
+
 # Follow symlinks while scanning (default: false).
 # follow_symlinks = false
 

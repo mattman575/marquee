@@ -1,0 +1,541 @@
+//! DB side of TMDB matching: which rows need the network, and writing results back.
+//! The network code (marquee-meta) only ever sees these plain structs.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::queries::{find_or_create_episode, find_or_create_season, now};
+use crate::Result;
+use crate::parse::clean::sort_key;
+
+// ---------------------------------------------------------------- jobs
+
+#[derive(Debug, Clone)]
+pub struct MovieJob {
+    pub id: i64,
+    pub title: String,
+    pub year: Option<u16>,
+    pub tmdb_id: Option<u32>,
+    pub imdb_id: Option<String>,
+    pub local_poster: Option<String>,
+    pub local_fanart: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShowJob {
+    pub id: i64,
+    pub title: String,
+    pub year: Option<u16>,
+    pub tmdb_id: Option<u32>,
+    pub imdb_id: Option<String>,
+    pub local_poster: Option<String>,
+    pub local_fanart: Option<String>,
+    /// Fetch show details (+ show art). False when only new episodes need metadata.
+    pub fetch_details: bool,
+    /// Local seasons to fetch, each with the episode numbers we have files for.
+    pub seasons: Vec<(u32, Vec<u32>)>,
+}
+
+/// Unmatched movies that have at least one present file (and failed ones if asked).
+pub fn pending_movies(conn: &Connection, retry_failed: bool) -> Result<Vec<MovieJob>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path FROM movies m
+         WHERE (match_state = 'unmatched' OR (?1 AND match_state = 'failed'))
+           AND EXISTS (SELECT 1 FROM files f WHERE f.movie_id = m.id AND f.missing = 0)
+         ORDER BY sort_title",
+    )?;
+    let rows = stmt.query_map([retry_failed], |r| {
+        Ok(MovieJob {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            year: r.get::<_, Option<i64>>(2)?.and_then(|y| u16::try_from(y).ok()),
+            tmdb_id: r.get::<_, Option<i64>>(3)?.and_then(|t| u32::try_from(t).ok()),
+            imdb_id: r.get(4)?,
+            local_poster: r.get(5)?,
+            local_fanart: r.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn show_seasons(conn: &Connection, show_id: i64, only_unfetched: bool) -> Result<Vec<(u32, Vec<u32>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT se.season_number, e.episode_number FROM seasons se
+         JOIN episodes e ON e.season_id = se.id
+         WHERE se.show_id = ?1 AND (NOT ?2 OR e.fetched_at IS NULL)
+           AND EXISTS (SELECT 1 FROM file_episodes fe JOIN files f ON f.id = fe.file_id
+                       WHERE fe.episode_id = e.id AND f.missing = 0)
+         ORDER BY se.season_number, e.episode_number",
+    )?;
+    let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+    let rows = stmt.query_map(params![show_id, only_unfetched], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)))?;
+    for row in rows {
+        let (s, e) = row?;
+        match out.last_mut() {
+            Some((last, eps)) if *last == s => eps.push(e),
+            _ => out.push((s, vec![e])),
+        }
+    }
+    Ok(out)
+}
+
+fn show_job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShowJob> {
+    Ok(ShowJob {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        year: r.get::<_, Option<i64>>(2)?.and_then(|y| u16::try_from(y).ok()),
+        tmdb_id: r.get::<_, Option<i64>>(3)?.and_then(|t| u32::try_from(t).ok()),
+        imdb_id: r.get(4)?,
+        local_poster: r.get(5)?,
+        local_fanart: r.get(6)?,
+        fetch_details: true,
+        seasons: Vec::new(),
+    })
+}
+
+const SHOW_COLS: &str = "id, title, year, tmdb_id, imdb_id, poster_path, fanart_path";
+
+/// Unmatched shows (full match), plus matched shows with episodes that have no
+/// TMDB metadata yet (season fetch only).
+pub fn pending_shows(conn: &Connection, retry_failed: bool) -> Result<Vec<ShowJob>> {
+    let mut jobs: Vec<ShowJob> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SHOW_COLS} FROM shows
+             WHERE match_state = 'unmatched' OR (?1 AND match_state = 'failed') ORDER BY sort_title"
+        ))?;
+        let rows = stmt.query_map([retry_failed], show_job_from_row)?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for job in &mut jobs {
+        job.seasons = show_seasons(conn, job.id, false)?;
+    }
+    jobs.retain(|j| !j.seasons.is_empty());
+
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SHOW_COLS} FROM shows sh
+         WHERE match_state IN ('matched', 'manual') AND tmdb_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM seasons se JOIN episodes e ON e.season_id = se.id
+                       WHERE se.show_id = sh.id AND e.fetched_at IS NULL)
+         ORDER BY sort_title"
+    ))?;
+    let more: Vec<ShowJob> = stmt.query_map([], show_job_from_row)?.collect::<rusqlite::Result<_>>()?;
+    for mut job in more {
+        job.fetch_details = false;
+        job.seasons = show_seasons(conn, job.id, true)?;
+        if !job.seasons.is_empty() {
+            jobs.push(job);
+        }
+    }
+    Ok(jobs)
+}
+
+/// Matched shows to refresh. Without `all`, only ongoing ones (TMDB status
+/// "Returning Series" / "In Production" / "Planned" / "Pilot").
+pub fn refreshable_shows(conn: &Connection, title_filter: Option<&str>, all: bool) -> Result<Vec<ShowJob>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SHOW_COLS} FROM shows
+         WHERE match_state IN ('matched', 'manual') AND tmdb_id IS NOT NULL
+           AND (?1 OR status IS NULL OR status IN ('Returning Series', 'In Production', 'Planned', 'Pilot'))
+           AND (?2 IS NULL OR title LIKE '%' || ?2 || '%')
+         ORDER BY sort_title"
+    ))?;
+    let mut jobs: Vec<ShowJob> =
+        stmt.query_map(params![all || title_filter.is_some(), title_filter], show_job_from_row)?.collect::<rusqlite::Result<_>>()?;
+    for job in &mut jobs {
+        job.seasons = show_seasons(conn, job.id, false)?;
+    }
+    Ok(jobs)
+}
+
+// ---------------------------------------------------------------- results
+
+#[derive(Debug, Clone, Default)]
+pub struct MovieMeta {
+    pub tmdb_id: u32,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<u16>,
+    pub overview: Option<String>,
+    pub tagline: Option<String>,
+    pub runtime_min: Option<u32>,
+    pub genres: Option<String>,
+    pub rating: Option<f64>,
+    pub release_date: Option<String>,
+    pub imdb_id: Option<String>,
+    pub tmdb_poster: Option<String>,
+    pub tmdb_fanart: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShowMeta {
+    pub tmdb_id: u32,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<u16>,
+    pub overview: Option<String>,
+    pub status: Option<String>,
+    pub genres: Option<String>,
+    pub rating: Option<f64>,
+    pub first_air_date: Option<String>,
+    pub imdb_id: Option<String>,
+    pub tmdb_poster: Option<String>,
+    pub tmdb_fanart: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SeasonMeta {
+    pub number: u32,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub tmdb_poster: Option<String>,
+    pub poster_cache: Option<String>,
+    pub episodes: Vec<EpisodeMeta>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeMeta {
+    pub number: u32,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub runtime_min: Option<u32>,
+    pub tmdb_still: Option<String>,
+    pub still_cache: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArtCache {
+    pub poster: Option<String>,
+    pub fanart: Option<String>,
+}
+
+/// Write a successful movie match. If another row already has this tmdb_id
+/// (two versions parsed differently), this row is merged into it.
+/// Returns the surviving row id.
+pub fn apply_movie_match(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCache) -> Result<i64> {
+    let other: Option<i64> = conn
+        .query_row("SELECT id FROM movies WHERE tmdb_id = ?1 AND id != ?2", params![m.tmdb_id, id], |r| r.get(0))
+        .optional()?;
+    let target = match other {
+        Some(keep) => {
+            merge_movie(conn, id, keep)?;
+            keep
+        }
+        None => id,
+    };
+    conn.execute(
+        "UPDATE movies SET
+            tmdb_id = ?2, title = ?3, sort_title = ?4, original_title = ?5, year = ?6,
+            overview = ?7, tagline = ?8, runtime_min = ?9, genres = ?10, rating = ?11,
+            release_date = ?12, imdb_id = COALESCE(?13, imdb_id),
+            tmdb_poster = ?14, tmdb_fanart = ?15,
+            poster_cache = COALESCE(?16, poster_cache), fanart_cache = COALESCE(?17, fanart_cache),
+            match_state = CASE WHEN match_state = 'manual' THEN 'manual' ELSE 'matched' END,
+            match_attempted_at = ?18, match_error = NULL
+         WHERE id = ?1",
+        params![
+            target,
+            m.tmdb_id,
+            m.title,
+            sort_key(&m.title),
+            m.original_title,
+            m.year,
+            m.overview,
+            m.tagline,
+            m.runtime_min,
+            m.genres,
+            m.rating,
+            m.release_date,
+            m.imdb_id,
+            m.tmdb_poster,
+            m.tmdb_fanart,
+            art.poster,
+            art.fanart,
+            now()
+        ],
+    )?;
+    Ok(target)
+}
+
+/// `state` is 'failed' (nothing matched: don't retry automatically) or
+/// 'unmatched' (transient error: retry next run).
+pub fn record_movie_failure(conn: &Connection, id: i64, state: &str, error: &str, art: &ArtCache) -> Result<()> {
+    conn.execute(
+        "UPDATE movies SET match_state = ?2, match_error = ?3, match_attempted_at = ?4,
+            poster_cache = COALESCE(?5, poster_cache), fanart_cache = COALESCE(?6, fanart_cache)
+         WHERE id = ?1",
+        params![id, state, error, now(), art.poster, art.fanart],
+    )?;
+    Ok(())
+}
+
+pub fn record_show_failure(conn: &Connection, id: i64, state: &str, error: &str, art: &ArtCache) -> Result<()> {
+    conn.execute(
+        "UPDATE shows SET match_state = ?2, match_error = ?3, match_attempted_at = ?4,
+            poster_cache = COALESCE(?5, poster_cache), fanart_cache = COALESCE(?6, fanart_cache)
+         WHERE id = ?1",
+        params![id, state, error, now(), art.poster, art.fanart],
+    )?;
+    Ok(())
+}
+
+/// Write show details (if fetched) and season/episode metadata. Returns the surviving row id.
+pub fn apply_show_match(
+    conn: &Connection,
+    id: i64,
+    show: Option<&ShowMeta>,
+    art: &ArtCache,
+    seasons: &[SeasonMeta],
+    fetched_seasons: &[u32],
+) -> Result<i64> {
+    let mut target = id;
+    if let Some(m) = show {
+        let other: Option<i64> = conn
+            .query_row("SELECT id FROM shows WHERE tmdb_id = ?1 AND id != ?2", params![m.tmdb_id, id], |r| r.get(0))
+            .optional()?;
+        if let Some(keep) = other {
+            merge_show(conn, id, keep)?;
+            target = keep;
+        }
+        conn.execute(
+            "UPDATE shows SET
+                tmdb_id = ?2, title = ?3, sort_title = ?4, original_title = ?5, year = ?6,
+                overview = ?7, status = ?8, genres = ?9, rating = ?10, first_air_date = ?11,
+                imdb_id = COALESCE(?12, imdb_id), tmdb_poster = ?13, tmdb_fanart = ?14,
+                poster_cache = COALESCE(?15, poster_cache), fanart_cache = COALESCE(?16, fanart_cache),
+                match_state = CASE WHEN match_state = 'manual' THEN 'manual' ELSE 'matched' END,
+                match_attempted_at = ?17, match_error = NULL, last_refreshed = ?17
+             WHERE id = ?1",
+            params![
+                target,
+                m.tmdb_id,
+                m.title,
+                sort_key(&m.title),
+                m.original_title,
+                m.year,
+                m.overview,
+                m.status,
+                m.genres,
+                m.rating,
+                m.first_air_date,
+                m.imdb_id,
+                m.tmdb_poster,
+                m.tmdb_fanart,
+                art.poster,
+                art.fanart,
+                now()
+            ],
+        )?;
+    }
+
+    let mut upd_season = conn.prepare_cached(
+        "UPDATE seasons SET title = ?3, overview = ?4, air_date = ?5, tmdb_poster = ?6,
+            poster_cache = COALESCE(?7, poster_cache)
+         WHERE show_id = ?1 AND season_number = ?2 RETURNING id",
+    )?;
+    let mut upd_ep = conn.prepare_cached(
+        "UPDATE episodes SET title = ?3, overview = ?4, air_date = ?5, runtime_min = ?6,
+            tmdb_still = ?7, still_cache = COALESCE(?8, still_cache), fetched_at = ?9
+         WHERE season_id = ?1 AND episode_number = ?2",
+    )?;
+    for s in seasons {
+        let season_id: Option<i64> = upd_season
+            .query_row(
+                params![target, s.number, s.title, s.overview, s.air_date, s.tmdb_poster, s.poster_cache],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(season_id) = season_id else { continue };
+        for e in &s.episodes {
+            upd_ep.execute(params![
+                season_id,
+                e.number,
+                e.title,
+                e.overview,
+                e.air_date,
+                e.runtime_min,
+                e.tmdb_still,
+                e.still_cache,
+                now()
+            ])?;
+        }
+    }
+    // Episodes TMDB doesn't know (or seasons it 404'd) are marked fetched too,
+    // so they don't trigger a network request on every run.
+    let mut mark = conn.prepare_cached(
+        "UPDATE episodes SET fetched_at = ?3 WHERE fetched_at IS NULL AND season_id =
+            (SELECT id FROM seasons WHERE show_id = ?1 AND season_number = ?2)",
+    )?;
+    for n in fetched_seasons {
+        mark.execute(params![target, n, now()])?;
+    }
+    Ok(target)
+}
+
+// ---------------------------------------------------------------- merging
+
+/// Move files and watch state from movie `from` into `into`, then delete `from`.
+/// If both have watch state, `into`'s wins.
+pub fn merge_movie(conn: &Connection, from: i64, into: i64) -> Result<()> {
+    conn.execute("UPDATE files SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
+    conn.execute("UPDATE OR IGNORE watch_state SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
+    conn.execute(
+        "UPDATE movies SET
+            poster_path = COALESCE(poster_path, (SELECT poster_path FROM movies WHERE id = ?1)),
+            fanart_path = COALESCE(fanart_path, (SELECT fanart_path FROM movies WHERE id = ?1)),
+            poster_cache = COALESCE(poster_cache, (SELECT poster_cache FROM movies WHERE id = ?1)),
+            fanart_cache = COALESCE(fanart_cache, (SELECT fanart_cache FROM movies WHERE id = ?1))
+         WHERE id = ?2",
+        [from, into],
+    )?;
+    conn.execute("DELETE FROM movies WHERE id = ?1", [from])?;
+    Ok(())
+}
+
+/// Move every season/episode/file link/watch state of show `from` into `into`.
+pub fn merge_show(conn: &Connection, from: i64, into: i64) -> Result<()> {
+    let eps: Vec<(i64, u32, u32, Option<String>)> = conn
+        .prepare(
+            "SELECT e.id, se.season_number, e.episode_number, e.title
+             FROM episodes e JOIN seasons se ON se.id = e.season_id WHERE se.show_id = ?1",
+        )?
+        .query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (from_ep, season, number, title) in eps {
+        let season_id = find_or_create_season(conn, into, season)?;
+        let into_ep = find_or_create_episode(conn, season_id, number, title.as_deref())?;
+        conn.execute("UPDATE OR IGNORE file_episodes SET episode_id = ?2 WHERE episode_id = ?1", [from_ep, into_ep])?;
+        conn.execute("UPDATE OR IGNORE watch_state SET episode_id = ?2 WHERE episode_id = ?1", [from_ep, into_ep])?;
+    }
+    conn.execute(
+        "UPDATE shows SET
+            folder_path = COALESCE(folder_path, (SELECT folder_path FROM shows WHERE id = ?1)),
+            poster_path = COALESCE(poster_path, (SELECT poster_path FROM shows WHERE id = ?1)),
+            fanart_path = COALESCE(fanart_path, (SELECT fanart_path FROM shows WHERE id = ?1))
+         WHERE id = ?2",
+        [from, into],
+    )?;
+    // Cascades remove the old seasons/episodes and any links that were duplicates.
+    conn.execute("DELETE FROM shows WHERE id = ?1", [from])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- reads
+
+#[derive(Debug, Clone)]
+pub struct UnmatchedRow {
+    pub kind: &'static str,
+    pub title: String,
+    pub year: Option<u16>,
+    pub state: String,
+    pub error: Option<String>,
+}
+
+pub fn list_unmatched(conn: &Connection) -> Result<Vec<UnmatchedRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT 'movie', title, year, match_state, match_error, sort_title FROM movies m
+           WHERE match_state IN ('unmatched', 'failed')
+             AND EXISTS (SELECT 1 FROM files f WHERE f.movie_id = m.id AND f.missing = 0)
+         UNION ALL
+         SELECT 'show', title, year, match_state, match_error, sort_title FROM shows
+           WHERE match_state IN ('unmatched', 'failed')
+         ORDER BY 1, 6",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(UnmatchedRow {
+            kind: if r.get::<_, String>(0)? == "movie" { "movie" } else { "show" },
+            title: r.get(1)?,
+            year: r.get::<_, Option<i64>>(2)?.and_then(|y| u16::try_from(y).ok()),
+            state: r.get(3)?,
+            error: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::queries::{self, MovieRecord, ShowRecord};
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn movie_match_merges_duplicate_tmdb_rows() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let a = queries::find_or_create_movie(&conn, &MovieRecord { title: "Se7en".into(), year: Some(1995), ..Default::default() }).unwrap();
+        let b = queries::find_or_create_movie(&conn, &MovieRecord { title: "Seven".into(), year: Some(1995), ..Default::default() }).unwrap();
+        assert_ne!(a, b);
+        queries::upsert_file(&conn, "/m/a.mkv", 1, 1, "/m", Some(a)).unwrap();
+        queries::upsert_file(&conn, "/m/b.mkv", 1, 1, "/m", Some(b)).unwrap();
+        conn.execute("INSERT INTO watch_state (movie_id, position_s) VALUES (?1, 42)", [b]).unwrap();
+
+        assert_eq!(pending_movies(&conn, false).unwrap().len(), 2);
+        let meta = MovieMeta { tmdb_id: 807, title: "Se7en".into(), year: Some(1995), ..Default::default() };
+        assert_eq!(apply_movie_match(&conn, a, &meta, &ArtCache::default()).unwrap(), a);
+        assert_eq!(apply_movie_match(&conn, b, &meta, &ArtCache::default()).unwrap(), a);
+
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM movies"), 1);
+        assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM files WHERE movie_id = {a}")), 2);
+        assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM watch_state WHERE movie_id = {a}")), 1);
+        assert!(pending_movies(&conn, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_movies_only_retried_on_request() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let id = queries::find_or_create_movie(&conn, &MovieRecord { title: "zzz".into(), ..Default::default() }).unwrap();
+        queries::upsert_file(&conn, "/m/z.mkv", 1, 1, "/m", Some(id)).unwrap();
+        record_movie_failure(&conn, id, "failed", "no match", &ArtCache::default()).unwrap();
+        assert!(pending_movies(&conn, false).unwrap().is_empty());
+        assert_eq!(pending_movies(&conn, true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn show_match_fills_episodes_and_merges() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let link = |show: i64, season: u32, ep: u32, path: &str| {
+            let s = queries::find_or_create_season(&conn, show, season).unwrap();
+            let e = queries::find_or_create_episode(&conn, s, ep, None).unwrap();
+            let f = queries::upsert_file(&conn, path, 1, 1, "/tv", None).unwrap();
+            queries::set_file_episodes(&conn, f, &[e]).unwrap();
+        };
+        let a = queries::find_or_create_show(&conn, &ShowRecord { title: "The Office (US)".into(), ..Default::default() }).unwrap();
+        let b = queries::find_or_create_show(&conn, &ShowRecord { title: "The Office".into(), year: Some(2005), ..Default::default() }).unwrap();
+        link(a, 1, 1, "/tv/a1");
+        link(a, 1, 2, "/tv/a2");
+        link(b, 1, 2, "/tv/b2"); // same episode, other version
+        link(b, 2, 1, "/tv/b3");
+
+        let jobs = pending_shows(&conn, false).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.iter().find(|j| j.id == a).unwrap().seasons, vec![(1, vec![1, 2])]);
+
+        let meta = ShowMeta { tmdb_id: 2316, title: "The Office".into(), ..Default::default() };
+        let s1 = SeasonMeta {
+            number: 1,
+            episodes: vec![EpisodeMeta { number: 1, title: Some("Pilot".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        apply_show_match(&conn, a, Some(&meta), &ArtCache::default(), &[s1], &[1]).unwrap();
+        apply_show_match(&conn, b, Some(&meta), &ArtCache::default(), &[], &[1, 2]).unwrap();
+
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM shows"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM seasons"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM episodes"), 3);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM file_episodes"), 4);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM episodes WHERE title = 'Pilot'"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM episodes WHERE fetched_at IS NULL"), 0);
+        assert!(pending_shows(&conn, false).unwrap().is_empty());
+
+        // A new local episode on a matched show only needs a season fetch.
+        let show = count(&conn, "SELECT id FROM shows");
+        link(show, 2, 5, "/tv/new");
+        let jobs = pending_shows(&conn, false).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(!jobs[0].fetch_details);
+        assert_eq!(jobs[0].seasons, vec![(2, vec![5])]);
+    }
+}

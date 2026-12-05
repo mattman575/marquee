@@ -1,0 +1,13 @@
+[package]
+name = "marquee-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+image-webp = "0.2.5"
+marquee-core = { path = "../core" }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "native-tls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }

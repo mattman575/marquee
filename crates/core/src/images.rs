@@ -1,0 +1,70 @@
+//! Image cache layout, shared by the downloader (marquee-meta) and the UI.
+//!
+//! `{cache_dir}/images/{stem}_{width}.webp`. Stems:
+//!   movie/{tmdb}_poster, movie/{tmdb}_fanart, tv/{tmdb}_poster, tv/{tmdb}_fanart,
+//!   tv/{tmdb}_s{n}_poster, tv/{tmdb}_s{n}e{m}_still, local/{movie|show}_{rowid}_{poster|fanart}
+//! (TMDB movie and TV ids are separate id spaces, hence the movie/ and tv/ prefixes.)
+
+use std::path::{Path, PathBuf};
+
+use crate::Result;
+use crate::config::project_dirs;
+
+pub const POSTER_WIDTHS: &[u32] = &[200, 400, 780];
+pub const FANART_WIDTHS: &[u32] = &[640, 1280];
+pub const SEASON_POSTER_WIDTHS: &[u32] = &[200, 400];
+pub const STILL_WIDTHS: &[u32] = &[300];
+
+pub fn images_dir() -> Result<PathBuf> {
+    Ok(project_dirs()?.cache_dir().join("images"))
+}
+
+pub fn image_path(dir: &Path, stem: &str, width: u32) -> PathBuf {
+    dir.join(format!("{stem}_{width}.webp"))
+}
+
+/// Smallest cached width >= `want` (or the largest available).
+pub fn best_width(widths: &[u32], want: u32) -> u32 {
+    widths
+        .iter()
+        .copied()
+        .find(|&w| w >= want)
+        .unwrap_or_else(|| *widths.last().expect("non-empty widths"))
+}
+
+pub fn movie_stem(tmdb_id: u32, role: &str) -> String {
+    format!("movie/{tmdb_id}_{role}")
+}
+
+pub fn show_stem(tmdb_id: u32, role: &str) -> String {
+    format!("tv/{tmdb_id}_{role}")
+}
+
+pub fn season_stem(tmdb_id: u32, season: u32) -> String {
+    format!("tv/{tmdb_id}_s{season}_poster")
+}
+
+pub fn still_stem(tmdb_id: u32, season: u32, episode: u32) -> String {
+    format!("tv/{tmdb_id}_s{season}e{episode}_still")
+}
+
+/// Local sidecar art is keyed by row id so it works for unmatched items too.
+pub fn local_stem(kind: &str, row_id: i64, role: &str) -> String {
+    format!("local/{kind}_{row_id}_{role}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widths_and_paths() {
+        assert_eq!(best_width(POSTER_WIDTHS, 150), 200);
+        assert_eq!(best_width(POSTER_WIDTHS, 201), 400);
+        assert_eq!(best_width(POSTER_WIDTHS, 5000), 780);
+        assert_eq!(
+            image_path(Path::new("/c"), &movie_stem(603, "poster"), 400),
+            Path::new("/c/movie/603_poster_400.webp")
+        );
+    }
+}
