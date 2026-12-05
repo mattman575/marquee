@@ -10,6 +10,10 @@ use std::time::Instant;
 use eframe::egui;
 
 pub enum Step {
+    /// MARQUEE_SCREENSHOTS_SETTINGS=1: open settings at section N,
+    Settings(usize),
+    /// change a few settings and press Save.
+    EditSettings,
     OpenFirstMovie,
     /// Press Play on the open movie (only with MARQUEE_SCREENSHOTS_PLAY=1),
     PlayFirstFile,
@@ -57,6 +61,30 @@ impl Shots {
         let dir = PathBuf::from(std::env::var_os("MARQUEE_SCREENSHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
         let play = std::env::var_os("MARQUEE_SCREENSHOTS_PLAY").is_some();
+        if std::env::var_os("MARQUEE_SCREENSHOTS_SETTINGS").is_some() {
+            let names = vec!["s0-grid", "s1-library", "s2-metadata", "s3-playback", "s4-advanced", "s5-about", "s6-saved"];
+            let steps: Vec<fn() -> Step> = vec![
+                || Step::Settings(0),
+                || Step::Settings(1),
+                || Step::Settings(2),
+                || Step::Settings(3),
+                || Step::Settings(4),
+                || Step::EditSettings,
+                || Step::Quit,
+            ];
+            return Some(Shots {
+                dir,
+                step: 0,
+                settled_frames: 0,
+                in_flight: None,
+                started: *crate::START.get_or_init(Instant::now),
+                first_library_frame: None,
+                names,
+                steps,
+                not_before: None,
+                waiting_for_end: false,
+            });
+        }
         if std::env::var_os("MARQUEE_SCREENSHOTS_FOLDER").is_some() {
             let names = vec!["f0-welcome", "f1-browser", "f2-folders", "f3-library"];
             let steps: Vec<fn() -> Step> = vec![|| Step::OpenFolders, || Step::AddFolder, || Step::CloseFolders, || Step::Quit];

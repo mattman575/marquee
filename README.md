@@ -96,8 +96,14 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
   are dropped), and GPU textures live in an LRU (300 entries; textures drawn this
   frame are never evicted).
 - `Esc` or mouse back button returns to the grid. Wayland app id: `marquee`.
+- **Settings** (top bar, or `Ctrl+,`) covers everything in `config.toml`:
+  library folders and scanning, TMDB key (with a "Test key" button), language,
+  thumbnails and request limit, player mode, mpv program and options, database
+  location, plus "Retry failed matches", "Refresh show info" and the file
+  locations. Saving rewrites only the changed lines (comments are kept) and
+  applies at once; only a new database location needs a restart.
 - **Choose media folder…** (top bar, and on an empty library) opens the folder
-  browser; **Folders** lists library folders to remove them. Configured folders
+  browser; Settings > Library > Manage folders removes them. Configured folders
   that don't exist (like the samples) are replaced when you pick their parent.
   The browser is built in (works on any compositor, no portal needed); "System dialog…"
   uses zenity/kdialog when installed. The kind (movies / TV / both) is guessed

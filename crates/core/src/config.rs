@@ -9,7 +9,7 @@ use crate::{Error, Result};
 
 pub const EXAMPLE: &str = include_str!("../../../config.example.toml");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LibraryKind {
     Movies,
@@ -50,7 +50,7 @@ impl LibraryKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Library {
     pub path: PathBuf,
@@ -79,7 +79,7 @@ pub enum PlayerMode {
     External,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -134,6 +134,29 @@ impl Default for Config {
     }
 }
 
+impl PlayerMode {
+    pub const ALL: [PlayerMode; 3] = [PlayerMode::Auto, PlayerMode::Embedded, PlayerMode::External];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlayerMode::Auto => "auto",
+            PlayerMode::Embedded => "embedded",
+            PlayerMode::External => "external",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayerMode::Auto => "Built-in, or mpv window if libmpv is missing",
+            PlayerMode::Embedded => "Built-in only",
+            PlayerMode::External => "Separate mpv window",
+        }
+    }
+}
+
+/// Limits enforced when saving settings.
+pub const CONCURRENCY_RANGE: std::ops::RangeInclusive<usize> = 1..=32;
+
 pub fn project_dirs() -> Result<ProjectDirs> {
     ProjectDirs::from("", "", "marquee")
         .ok_or_else(|| Error::Config("could not determine home directory".into()))
@@ -153,6 +176,12 @@ impl Config {
             cfg.tmdb_api_key = Some(key.trim().to_owned());
         }
         Ok(cfg)
+    }
+
+    /// The file's own values (no `TMDB_API_KEY` override): what the settings
+    /// screen edits.
+    pub fn load_file(path: &Path) -> Result<Self> {
+        Self::parse(&read_or_starter(path)?)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -300,6 +329,209 @@ pub fn remove_library(path: &Path, folder: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Write every top-level setting of `new` into the config file at `path`.
+/// Lines for settings that didn't change are left alone, as are comments and
+/// the `[[library]]` blocks; a setting that isn't in the file yet is added
+/// next to its commented-out example (or at the end of the top section), but
+/// only if it differs from the default.
+pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
+    if new.language.trim().is_empty() {
+        return Err(Error::Config("language can't be empty (e.g. en-US)".into()));
+    }
+    if !CONCURRENCY_RANGE.contains(&new.tmdb_concurrency) {
+        return Err(Error::Config(format!(
+            "concurrent requests must be {}–{}",
+            CONCURRENCY_RANGE.start(),
+            CONCURRENCY_RANGE.end()
+        )));
+    }
+    if new.mpv_path.trim().is_empty() {
+        return Err(Error::Config("mpv program can't be empty".into()));
+    }
+    let text = read_or_starter(path)?;
+    let old = Config::parse(&text)?;
+    let d = Config::default();
+    let s = |v: &str| toml::Value::String(v.to_owned()).to_string();
+    let b = |v: bool| v.to_string();
+    let path_str = |p: &Option<PathBuf>| -> Result<Option<String>> {
+        p.as_ref()
+            .map(|p| p.to_str().map(s).ok_or_else(|| Error::Config("database path is not valid UTF-8".into())))
+            .transpose()
+    };
+    // (key, changed, value to write (None = remove the line), is default)
+    let fields: Vec<(&str, bool, Option<String>, bool)> = vec![
+        (
+            "tmdb_api_key",
+            old.tmdb_api_key != new.tmdb_api_key,
+            Some(s(new.tmdb_api_key.as_deref().unwrap_or("").trim())),
+            new.tmdb_api_key.is_none(),
+        ),
+        ("language", old.language != new.language, Some(s(new.language.trim())), new.language == d.language),
+        (
+            "tmdb_concurrency",
+            old.tmdb_concurrency != new.tmdb_concurrency,
+            Some(new.tmdb_concurrency.to_string()),
+            new.tmdb_concurrency == d.tmdb_concurrency,
+        ),
+        ("download_stills", old.download_stills != new.download_stills, Some(b(new.download_stills)), new.download_stills),
+        ("player", old.player != new.player, Some(s(new.player.as_str())), new.player == d.player),
+        ("mpv_path", old.mpv_path != new.mpv_path, Some(s(new.mpv_path.trim())), new.mpv_path == d.mpv_path),
+        (
+            "mpv_args",
+            old.mpv_args != new.mpv_args,
+            Some(toml::Value::Array(new.mpv_args.iter().map(|a| toml::Value::String(a.clone())).collect()).to_string()),
+            new.mpv_args.is_empty(),
+        ),
+        ("watch", old.watch != new.watch, Some(b(new.watch)), new.watch),
+        ("follow_symlinks", old.follow_symlinks != new.follow_symlinks, Some(b(new.follow_symlinks)), !new.follow_symlinks),
+        ("db_path", old.db_path != new.db_path, path_str(&new.db_path)?, new.db_path.is_none()),
+    ];
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    for (key, changed, value, is_default) in fields {
+        if changed {
+            set_top_level(&mut lines, key, value.as_deref(), is_default);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let check = Config::parse(&out)?;
+    let mut expect = new.clone();
+    expect.libraries = old.libraries.clone();
+    expect.tmdb_api_key = expect.tmdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
+    expect.language = expect.language.trim().to_owned();
+    expect.mpv_path = expect.mpv_path.trim().to_owned();
+    if check != expect {
+        return Err(Error::Config("could not update the config file safely; edit it by hand".into()));
+    }
+    write_atomic(path, &out)
+}
+
+/// `key = value` in the top-level section (before the first `[table]`).
+fn set_top_level(lines: &mut Vec<String>, key: &str, value: Option<&str>, is_default: bool) {
+    let top_end = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+    let assigns = |line: &str, commented: bool| {
+        let mut t = line.trim_start();
+        if commented {
+            let Some(rest) = t.strip_prefix('#') else { return false };
+            t = rest.trim_start();
+        }
+        t.strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    if let Some(i) = (0..top_end).find(|&i| assigns(&lines[i], false)) {
+        // A multi-line array runs until its brackets balance.
+        let mut end = i;
+        let mut depth = 0i32;
+        loop {
+            depth += bracket_depth(&lines[end]);
+            if depth <= 0 || end + 1 >= top_end {
+                break;
+            }
+            end += 1;
+        }
+        match value {
+            Some(v) => {
+                lines.splice(i..=end, [format!("{key} = {v}")]);
+            }
+            None => {
+                lines.drain(i..=end);
+            }
+        }
+        return;
+    }
+    let Some(v) = value.filter(|_| !is_default) else { return };
+    let line = format!("{key} = {v}");
+    match (0..top_end).find(|&i| assigns(&lines[i], true)) {
+        Some(i) => lines.insert(i + 1, line),
+        None => {
+            // End of the top section, before its trailing blank/comment lines
+            // (they usually introduce the first table).
+            let mut at = top_end;
+            while at > 0 && (lines[at - 1].trim().is_empty() || lines[at - 1].trim_start().starts_with('#')) {
+                at -= 1;
+            }
+            lines.insert(at, line);
+        }
+    }
+}
+
+/// Net `[` minus `]` outside strings and comments.
+fn bracket_depth(line: &str) -> i32 {
+    let mut depth = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => break,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            },
+        }
+    }
+    depth
+}
+
+/// Split an mpv argument string the way a shell would (spaces separate,
+/// quotes group, backslash escapes).
+pub fn split_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') | (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                has = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                has = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Inverse of `split_args` (quotes only where needed).
+pub fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || "\"'\\".contains(c)) {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\"'\"'"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn expand_tilde(p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~")
         && let Some(home) = std::env::var_os("HOME")
@@ -355,6 +587,61 @@ mod tests {
         assert_eq!(cfg.libraries.len(), 1);
         assert_eq!(cfg.libraries[0].kind, LibraryKind::Tv);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_settings_edits_only_what_changed() {
+        let dir = std::env::temp_dir().join(format!("marquee-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let original = format!(
+            "{}\nmpv_args = [\n  \"--fs\", # full\n  \"--a=[x]\",\n]\n# keep me\n\n[[library]]\npath = \"/m\"\nkind = \"movies\"\n",
+            EXAMPLE.replace("tmdb_api_key = \"\"", "tmdb_api_key = \"old\"   # my key").split("# kind = ").next().unwrap()
+        );
+        std::fs::write(&path, &original).unwrap();
+        let mut c = Config::load_file(&path).unwrap();
+        assert_eq!(c.mpv_args, ["--fs", "--a=[x]"]);
+
+        // Unchanged → file untouched.
+        save_settings(&path, &c).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        c.tmdb_api_key = Some(" new ".into());
+        c.language = "de-DE".into();
+        c.player = PlayerMode::External;
+        c.mpv_args = vec!["--hwdec=auto".into(), "--title=a b".into()];
+        c.follow_symlinks = true;
+        c.db_path = Some(dir.join("x.db"));
+        c.libraries.clear(); // ignored: folders are edited separately
+        save_settings(&path, &c).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let back = Config::parse(&text).unwrap();
+        assert_eq!(back.tmdb_api_key.as_deref(), Some("new"));
+        assert_eq!((back.language.as_str(), back.player, back.follow_symlinks), ("de-DE", PlayerMode::External, true));
+        assert_eq!(back.mpv_args, ["--hwdec=auto", "--title=a b"]);
+        assert_eq!(back.libraries.len(), 1);
+        assert!(text.contains("# keep me") && text.contains("# player = \"auto\"\nplayer = \"external\""), "{text}");
+        assert!(!text.contains("\"--fs\", # full"), "old multi-line array fully replaced");
+
+        // Back to defaults: present lines are rewritten, db_path removed.
+        let mut d = Config { libraries: back.libraries.clone(), ..Default::default() };
+        save_settings(&path, &d).unwrap();
+        let back = Config::load_file(&path).unwrap();
+        assert_eq!(back, d);
+        assert!(!std::fs::read_to_string(&path).unwrap().lines().any(|l| l.starts_with("db_path")));
+
+        d.tmdb_concurrency = 0;
+        assert!(save_settings(&path, &d).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn args_round_trip() {
+        let args = split_args(r#"--fs  --title="a b" --x='it''s' c\ d """#);
+        assert_eq!(args, ["--fs", "--title=a b", "--x=its", "c d", ""]);
+        let tricky = vec!["--a=it's".to_owned(), "b c".into(), "".into(), "--plain".into()];
+        assert_eq!(split_args(&join_args(&tricky)), tricky);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use marquee_core::db::watch::WatchTarget;
 use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, ShowDetail, WatchState};
 use marquee_core::player::format_time;
 
-use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, ToReader};
+use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, SyncJob, ToReader};
 use crate::player::{Embedded, GetProcFn};
 use crate::player_ui::{self, PlayerUi};
 use marquee_core::config::PlayerMode;
@@ -20,6 +20,7 @@ use marquee_core::player::PlayRequest;
 use crate::browse::{self, Browse, Filter, Sort};
 use crate::fix::{FixAction, FixDialog};
 use crate::folders::{FolderAction, FoldersDialog};
+use crate::settings::{Section, SettingsAction, SettingsDialog};
 use marquee_core::config::Library as LibraryFolder;
 use crate::images::{ImageLoader, Key, TextureCache};
 use crate::shots::{Shots, Step};
@@ -136,6 +137,10 @@ pub struct MarqueeApp {
     /// Configured library folders (None until the backend has loaded the config).
     libraries: Option<Vec<LibraryFolder>>,
     folders: Option<FoldersDialog>,
+    settings_info: Option<crate::backend::SettingsInfo>,
+    settings: Option<SettingsDialog>,
+    /// mpv options changed: recreate the built-in player before the next play.
+    reset_player: bool,
     shots: Option<Shots>,
 }
 
@@ -171,6 +176,9 @@ impl MarqueeApp {
             in_player: false,
             libraries: None,
             folders: None,
+            settings_info: None,
+            settings: None,
+            reset_player: false,
             shots: Shots::from_env(),
         }
     }
@@ -215,7 +223,31 @@ impl MarqueeApp {
                     self.art.textures.clear_failed();
                     self.reload();
                 }
-                FromBackend::PlayerSetup(setup) => self.player_setup = Some(setup),
+                FromBackend::PlayerSetup(setup) => {
+                    if self.player_setup.as_ref().is_some_and(|old| old.mpv_args != setup.mpv_args) {
+                        self.reset_player = true;
+                    }
+                    self.player_setup = Some(setup);
+                }
+                FromBackend::Settings(info) => {
+                    if let Some(d) = &mut self.settings {
+                        d.refresh((*info).clone());
+                    }
+                    self.settings_info = Some(*info);
+                }
+                FromBackend::SettingsSaved(result) => {
+                    if result.is_ok() {
+                        self.status = "Settings saved".into();
+                    }
+                    if let Some(d) = &mut self.settings {
+                        d.save_result(result);
+                    }
+                }
+                FromBackend::KeyTest(result) => {
+                    if let Some(d) = &mut self.settings {
+                        d.key_result(result);
+                    }
+                }
                 FromBackend::Libraries(libs) => {
                     // First run (no folders yet): go straight to choosing one.
                     if self.libraries.is_none() && libs.is_empty() && self.shots.is_none() {
@@ -312,6 +344,13 @@ impl MarqueeApp {
 
     fn embedded_active(&self) -> bool {
         matches!(&self.embedded, Some(Ok(e)) if e.state().active)
+    }
+
+    fn open_settings(&mut self, section: Section) {
+        match &self.settings_info {
+            Some(info) => self.settings = Some(SettingsDialog::new(info.clone(), section)),
+            None => self.status = "Settings are still loading".into(),
+        }
     }
 
     /// Open the embedded player (creating it on first use) and load `req`; if
@@ -420,8 +459,8 @@ impl MarqueeApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(MARGIN - 8.0);
                 let sync = ui.add_enabled(!self.syncing, egui::Button::new("Sync"));
-                if ui.button("Folders").on_hover_text("See and remove library folders").clicked() {
-                    self.folders = Some(FoldersDialog::new(false));
+                if ui.button("Settings").on_hover_text("All settings: folders, metadata, playback… (Ctrl+,)").clicked() {
+                    self.open_settings(Section::Library);
                 }
                 let pick = egui::Button::new(RichText::new("Choose media folder…").strong().color(Color32::WHITE))
                     .fill(ui.visuals().selection.bg_fill);
@@ -455,7 +494,7 @@ impl eframe::App for MarqueeApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.art.textures.begin_frame();
         self.art.pixels_per_point = ctx.pixels_per_point();
@@ -466,6 +505,36 @@ impl eframe::App for MarqueeApp {
             && let Some(a) = dialog.show(&ctx, &mut self.fix_seq)
         {
             self.fix_action(a);
+        }
+        if self.reset_player && !self.in_player {
+            self.reset_player = false;
+            if let Some(Ok(mut player)) = self.embedded.take() {
+                player.shutdown(frame.gl().map(|gl| &**gl));
+            }
+        }
+        if let Some(dialog) = &mut self.settings {
+            let counts = self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
+            if let Some(a) = dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default(), counts) {
+                match a {
+                    SettingsAction::Save(cfg) => self.backend.send(ToReader::SaveSettings(cfg)),
+                    SettingsAction::TestKey(key) => self.backend.send(ToReader::TestKey(key)),
+                    SettingsAction::ChooseFolder => self.folders = Some(FoldersDialog::new(true)),
+                    SettingsAction::ManageFolders => self.folders = Some(FoldersDialog::new(false)),
+                    SettingsAction::Sync => {
+                        self.syncing = true;
+                        self.backend.sync();
+                    }
+                    SettingsAction::RetryFailed => {
+                        self.syncing = true;
+                        self.backend.job(SyncJob::RetryFailed);
+                    }
+                    SettingsAction::RefreshShows => {
+                        self.syncing = true;
+                        self.backend.job(SyncJob::RefreshShows);
+                    }
+                    SettingsAction::Close => self.settings = None,
+                }
+            }
         }
         if let Some(dialog) = &mut self.folders
             && let Some(a) = dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default())
@@ -489,7 +558,10 @@ impl eframe::App for MarqueeApp {
         if !self.in_player {
             let typing = ctx.memory(|m| m.focused().is_some());
             let back = ui.input(|i| i.key_pressed(KeyCode::Escape) || i.pointer.button_pressed(PointerButton::Extra1));
-            if self.fix.is_none() && self.folders.is_none() && back {
+            if ui.input(|i| i.modifiers.command && i.key_pressed(KeyCode::Comma)) && self.settings.is_none() {
+                self.open_settings(Section::Library);
+            }
+            if self.fix.is_none() && self.folders.is_none() && self.settings.is_none() && back {
                 match self.view {
                     View::Grid => self.browse[self.tab_index()].query.clear(),
                     _ => self.view = View::Grid,
@@ -658,7 +730,7 @@ impl eframe::App for MarqueeApp {
                 _ => true,
             };
             self.player_ui.pin_controls = true;
-            let folders_ready = self.folders.as_ref().is_none_or(|d| !d.busy);
+            let folders_ready = self.folders.as_ref().is_none_or(|d| !d.busy) && self.settings.as_ref().is_none_or(|d| !d.is_saving());
             let ready = folders_ready
                 && self.library.is_some()
                 && (art_settled || self.in_player)
@@ -698,6 +770,23 @@ impl eframe::App for MarqueeApp {
                     }
                 }
                 Some(Step::CloseFolders) => self.folders = None,
+                Some(Step::Settings(i)) => match &mut self.settings {
+                    Some(d) => d.section = Section::ALL[i],
+                    None => self.open_settings(Section::ALL[i]),
+                },
+                Some(Step::EditSettings) => {
+                    if let Some(d) = &mut self.settings {
+                        d.section = Section::Metadata;
+                        let mut c = self.settings_info.as_ref().map(|i| i.file.clone()).unwrap_or_default();
+                        c.language = "de-DE".into();
+                        c.tmdb_concurrency = 4;
+                        c.mpv_args = vec!["--hwdec=auto".into(), "--title=a b".into()];
+                        c.player = marquee_core::config::PlayerMode::External;
+                        d.set_draft_for_test(c.clone());
+                        d.start_saving();
+                        self.backend.send(ToReader::SaveSettings(Box::new(c)));
+                    }
+                }
                 Some(Step::StopPlayback) => {
                     if self.in_player
                         && let Some(Ok(p)) = &self.embedded

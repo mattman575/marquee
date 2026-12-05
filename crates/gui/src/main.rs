@@ -9,6 +9,7 @@ mod images;
 mod mpv;
 mod player;
 mod player_ui;
+mod settings;
 mod shots;
 
 use std::path::PathBuf;

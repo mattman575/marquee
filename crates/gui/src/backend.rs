@@ -66,7 +66,28 @@ pub enum FromBackend {
     FolderError(String),
     /// Folder watcher is running (`dirs` watched).
     Watching { dirs: usize, warnings: Vec<String> },
+    /// The config file's own settings (sent at startup and after every save).
+    Settings(Box<SettingsInfo>),
+    /// Saving settings finished.
+    SettingsSaved(Result<(), String>),
+    /// "Test key" result: Ok(message) or Err(reason).
+    KeyTest(Result<String, String>),
     Error(String),
+}
+
+/// What the settings screen shows and edits.
+#[derive(Clone, Debug)]
+pub struct SettingsInfo {
+    /// Values from the file (no environment overrides).
+    pub file: Config,
+    pub config_path: PathBuf,
+    /// The database in use (a changed `db_path` applies after restart).
+    pub db_path: PathBuf,
+    pub images_dir: Option<PathBuf>,
+    /// `TMDB_API_KEY` is set in the environment (and overrides the file).
+    pub env_key: bool,
+    /// `--db` given on the command line (overrides `db_path`).
+    pub db_override: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +106,16 @@ pub enum SyncJob {
     Fix { shows: bool, id: i64, tmdb_id: u32, title: String },
     /// Library folders changed: use this config from now on, then sync.
     Reconfigure(Box<Config>),
+    /// Try again on items TMDB couldn't match before.
+    RetryFailed,
+    /// Re-fetch metadata for all matched shows (new seasons/episodes).
+    RefreshShows,
+}
+
+enum Lookup {
+    Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
+    TestKey(Box<Config>),
+    Config(Box<Config>),
 }
 
 pub enum ToReader {
@@ -99,6 +130,8 @@ pub enum ToReader {
     Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
     AddLibrary { path: PathBuf, kind: LibraryKind },
     RemoveLibrary(PathBuf),
+    SaveSettings(Box<Config>),
+    TestKey(String),
 }
 
 /// Sender that wakes the UI after every message.
@@ -149,6 +182,10 @@ impl Backend {
     /// Ask for a scan + match. Requests made while one runs collapse into one.
     pub fn sync(&self) {
         let _ = self.sync.send(SyncJob::Sync);
+    }
+
+    pub fn job(&self, job: SyncJob) {
+        let _ = self.sync.send(job);
     }
 
     /// Re-match an item to `tmdb_id` (runs on the sync thread; replies `Fixed`).
@@ -202,6 +239,7 @@ fn reader_main(
         db_path: db_path.clone(),
     }));
     notify.send(FromBackend::Libraries(cfg.libraries.clone()));
+    send_settings(&notify, &cfg_path, &db_path, &overrides);
     {
         let (n, c, p) = (notify.clone(), cfg.clone(), db_path.clone());
         thread::Builder::new()
@@ -210,12 +248,12 @@ fn reader_main(
             .expect("spawn sync thread");
     }
     let mut watcher = if cfg.watch { start_watcher(&notify, &cfg, sync_tx.clone()) } else { None };
-    let lookup = (cfg.tmdb_api_key.is_some()).then(|| {
+    let lookup = {
         let (tx, rx) = mpsc::channel();
         let (n, c) = (notify.clone(), cfg.clone());
         thread::Builder::new().name("marquee-lookup".into()).spawn(move || lookup_main(n, c, rx)).expect("spawn lookup thread");
         tx
-    });
+    };
 
     let playing = Arc::new(AtomicBool::new(false));
     for cmd in commands {
@@ -238,14 +276,27 @@ fn reader_main(
                 Ok(()) => notify.send(FromBackend::WatchChanged),
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
             },
-            ToReader::Search { shows, query, year, seq } => match &lookup {
-                Some(tx) => {
-                    let _ = tx.send((shows, query, year, seq));
+            ToReader::Search { shows, query, year, seq } => {
+                let _ = lookup.send(Lookup::Search { shows, query, year, seq });
+            }
+            ToReader::TestKey(key) => {
+                let mut c = cfg.clone();
+                c.tmdb_api_key = Some(key.trim().to_owned()).filter(|k| !k.is_empty());
+                let _ = lookup.send(Lookup::TestKey(Box::new(c)));
+            }
+            ToReader::SaveSettings(new) => match config::save_settings(&cfg_path, &new) {
+                Ok(()) => {
+                    reconfigure(&notify, &cfg_path, &overrides, &mut cfg, &mut watcher, &sync_tx);
+                    let _ = lookup.send(Lookup::Config(Box::new(cfg.clone())));
+                    notify.send(FromBackend::PlayerSetup(PlayerSetup {
+                        mode: cfg.player,
+                        mpv_args: cfg.mpv_args.clone(),
+                        db_path: db_path.clone(),
+                    }));
+                    send_settings(&notify, &cfg_path, &db_path, &overrides);
+                    notify.send(FromBackend::SettingsSaved(Ok(())));
                 }
-                None => notify.send(FromBackend::SearchResults {
-                    seq,
-                    result: Err("No TMDB API key: set tmdb_api_key in the config to search TMDB.".into()),
-                }),
+                Err(e) => notify.send(FromBackend::SettingsSaved(Err(e.to_string()))),
             },
             ToReader::AddLibrary { path, kind } => {
                 match config::add_library(&cfg_path, &path, kind) {
@@ -342,6 +393,20 @@ fn send_library(notify: &Notify, conn: &Connection) {
     }
 }
 
+fn send_settings(notify: &Notify, cfg_path: &std::path::Path, db_path: &std::path::Path, overrides: &Overrides) {
+    match Config::load_file(cfg_path) {
+        Ok(file) => notify.send(FromBackend::Settings(Box::new(SettingsInfo {
+            file,
+            config_path: cfg_path.to_owned(),
+            db_path: db_path.to_owned(),
+            images_dir: marquee_core::images::images_dir().ok(),
+            env_key: std::env::var("TMDB_API_KEY").is_ok_and(|k| !k.trim().is_empty()),
+            db_override: overrides.db.is_some(),
+        }))),
+        Err(e) => notify.send(FromBackend::Error(format!("reading settings: {e}"))),
+    }
+}
+
 /// Library folders changed on disk: reload the config, tell the UI, restart the
 /// watcher on the new set of folders and have the sync thread rescan.
 fn reconfigure(
@@ -396,19 +461,37 @@ fn start_watcher(notify: &Notify, cfg: &Config, sync: Sender<SyncJob>) -> Option
 }
 
 /// Answers fix-match searches; only the newest queued request is run.
-fn lookup_main(notify: Notify, cfg: Config, requests: Receiver<(bool, String, Option<u16>, u64)>) {
+fn lookup_main(notify: Notify, cfg: Config, requests: Receiver<Lookup>) {
     let rt = marquee_meta::runtime();
-    let ctx = Ctx::from_config(&cfg);
-    while let Ok(mut req) = requests.recv() {
-        while let Ok(newer) = requests.try_recv() {
-            req = newer;
+    let no_key = || "No TMDB API key: add one in Settings > Metadata to search TMDB.".to_owned();
+    let mut ctx = Ctx::from_config(&cfg).ok();
+    while let Ok(first) = requests.recv() {
+        // Of the searches that queued up, only the newest is run.
+        let mut search = None;
+        for req in std::iter::once(first).chain(requests.try_iter()) {
+            match req {
+                Lookup::Search { shows, query, year, seq } => search = Some((shows, query, year, seq)),
+                Lookup::Config(c) => ctx = Ctx::from_config(&c).ok(),
+                Lookup::TestKey(c) => {
+                    let result = match Ctx::from_config(&c) {
+                        Ok(test) => match rt.block_on(marquee_meta::search(&test, false, "Inception", Some(2010))) {
+                            Ok(hits) if !hits.is_empty() => Ok("The key works.".to_owned()),
+                            Ok(_) => Ok("The key works (but the test search found nothing).".to_owned()),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Err(_) => Err("Enter a key first.".to_owned()),
+                    };
+                    notify.send(FromBackend::KeyTest(result));
+                }
+            }
         }
-        let (shows, query, year, seq) = req;
-        let result = match &ctx {
-            Ok(ctx) => rt.block_on(marquee_meta::search(ctx, shows, &query, year)).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        notify.send(FromBackend::SearchResults { seq, result });
+        if let Some((shows, query, year, seq)) = search {
+            let result = match &ctx {
+                Some(ctx) => rt.block_on(marquee_meta::search(ctx, shows, &query, year)).map_err(|e| e.to_string()),
+                None => Err(no_key()),
+            };
+            notify.send(FromBackend::SearchResults { seq, result });
+        }
     }
 }
 
@@ -418,7 +501,7 @@ fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiv
         Err(e) => return notify.send(FromBackend::Error(e.to_string())),
     };
     let rt = marquee_meta::runtime();
-    let ctx = Ctx::from_config(&cfg).ok(); // no key: scan only
+    let mut ctx = Ctx::from_config(&cfg).ok(); // no key: scan only
     let mut jobs = if cfg.libraries.is_empty() { Vec::new() } else { vec![SyncJob::Sync] };
     loop {
         // Fixes run first (someone is waiting on them); any number of sync
@@ -430,7 +513,44 @@ fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiv
                 SyncJob::Sync => sync = true,
                 SyncJob::Reconfigure(c) => {
                     cfg = *c;
+                    ctx = Ctx::from_config(&cfg).ok();
                     sync = true;
+                }
+                SyncJob::RetryFailed | SyncJob::RefreshShows => {
+                    let retry = matches!(job, SyncJob::RetryFailed);
+                    let summary = match &ctx {
+                        None => "No TMDB API key: add one in Settings > Metadata.".to_owned(),
+                        Some(ctx) => {
+                            let what = if retry { "Retrying failed matches…" } else { "Refreshing show info…" };
+                            notify.send(FromBackend::Status(what.into()));
+                            let mut done = 0usize;
+                            let on_event = |e: &Event| {
+                                if let Event::Movie { title, .. } | Event::Show { title, .. } = e {
+                                    done += 1;
+                                    notify.send(FromBackend::Status(format!("{what} {done}: {title}")));
+                                }
+                            };
+                            let run = async {
+                                if retry {
+                                    marquee_meta::match_pending(&mut conn, ctx, true, on_event).await
+                                } else {
+                                    marquee_meta::refresh_shows(&mut conn, ctx, None, true, on_event).await
+                                }
+                            };
+                            match rt.block_on(run) {
+                                Ok(s) => format!(
+                                    "{}: {} updated, {} not found, {} errors",
+                                    if retry { "Retry" } else { "Refresh" },
+                                    s.matched + s.updated,
+                                    s.not_found,
+                                    s.errors
+                                ),
+                                Err(e) => format!("Metadata failed: {e}"),
+                            }
+                        }
+                    };
+                    notify.send(FromBackend::ScanDone);
+                    notify.send(FromBackend::SyncDone(summary));
                 }
                 SyncJob::Changed(n) => changed = Some(changed.unwrap_or(0usize).saturating_add(n)),
                 SyncJob::Fix { shows, id, tmdb_id, title } => {
