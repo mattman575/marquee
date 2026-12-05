@@ -99,8 +99,7 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
 - **Choose media folder…** (top bar, and on an empty library) opens the folder
   browser; **Folders** lists library folders to remove them. Configured folders
   that don't exist (like the samples) are replaced when you pick their parent.
-  The browser is built in
-  folder browser (works on any compositor, no portal needed); "System dialog…"
+  The browser is built in (works on any compositor, no portal needed); "System dialog…"
   uses zenity/kdialog when installed. The kind (movies / TV / both) is guessed
   from the folder name. The watcher restarts on the new set and a sync runs.
 - `MARQUEE_SCREENSHOTS=<dir> marquee-gui` saves screenshots of grid/detail pages,
