@@ -67,7 +67,7 @@ it the app falls back to launching `mpv`. No system Lua is needed now or later
 (the scripting milestone vendors Lua 5.4).
 
 ```sh
-git clone https://github.com/OWNER/marquee
+git clone https://github.com/mattman575/marquee
 cd marquee
 cargo build --release
 ./target/release/marquee-gui     # the app; first run asks for your media folder

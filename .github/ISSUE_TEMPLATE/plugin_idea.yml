@@ -1,0 +1,38 @@
+name: Plugin idea
+description: An idea for a Lua plugin, or something the plugin API would need to support it
+labels: [plugins]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Scripting (M7) is **planned**; see [docs/scripting.md](https://github.com/mattman575/marquee/blob/main/docs/scripting.md) for the proposed API.
+        Ideas help shape it — especially ones the current design can't express.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should the plugin do?
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Which parts of the plugin API would it use?
+      multiple: true
+      options:
+        - Event hooks (scan, items added, playback, watched)
+        - Metadata provider
+        - Filename parser override
+        - Library queries / writes (watched, tags)
+        - CLI command
+        - GUI view / filter / theme (later)
+        - Something the API doesn't offer yet
+  - type: textarea
+    id: api
+    attributes:
+      label: API needs
+      description: Functions, events or permissions it would need (network hosts, folders), and anything missing from the design.
+  - type: input
+    id: service
+    attributes:
+      label: External services involved (if any)
+      placeholder: AniList, Trakt, Letterboxd, …

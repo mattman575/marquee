@@ -1,0 +1,52 @@
+name: Bug report
+description: Something doesn't work, crashes, or a file is recognised wrongly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please don't paste API keys or your full config.
+        For **wrongly recognised files**, the path relative to the library folder is the most useful thing you can give us.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: paths
+    attributes:
+      label: File paths (for scanning / matching problems)
+      description: |
+        Paths relative to the library folder, the library kind (movies / tv / mixed),
+        and what marquee made of them (`marquee list unknown`, `marquee list episodes`).
+        Anonymise folder names above the library if you like.
+      placeholder: |
+        Library kind: mixed
+        Shows/Some Show/Some Show Season 2/[Group] Some Show - 14.mkv
+        → shown as season 1 episode 14, expected season 2 episode 1
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output / logs
+      description: Terminal output of `marquee` or `marquee-gui` around the problem.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: marquee version or commit
+      placeholder: 0.1.0 / git rev-parse --short HEAD
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, desktop / compositor, GPU
+      placeholder: CachyOS, Hyprland, AMD RX 7800
+  - type: input
+    id: mpv
+    attributes:
+      label: mpv version (for playback problems)
+      placeholder: mpv --version | head -1
