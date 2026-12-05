@@ -25,12 +25,14 @@ const READ_TIMEOUT: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIME_POS_REQUEST: i64 = 1;
 
+/// Something to play, and where to start.
 #[derive(Debug, Clone)]
 pub struct PlayRequest {
     /// File path (or any URL mpv understands).
     pub source: String,
     /// Shown in mpv's window title.
     pub title: String,
+    /// What progress is saved to.
     pub target: WatchTarget,
     /// Resume position in seconds.
     pub start: Option<f64>,
@@ -51,14 +53,18 @@ pub struct Tracker {
 /// How a session ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Finished {
+    /// Playback position in seconds.
     pub position: f64,
+    /// Length in seconds, once known.
     pub duration: Option<f64>,
+    /// Watched to the end (or marked watched).
     pub watched: bool,
     /// False if playback never started (bad file, instant quit): nothing was saved.
     pub played: bool,
 }
 
 impl Tracker {
+    /// A tracker for `target`, nothing played yet.
     pub fn new(target: WatchTarget) -> Self {
         Tracker { target, position: None, duration: None, eof: false, last_save: Instant::now() }
     }
@@ -70,16 +76,19 @@ impl Tracker {
         first
     }
 
+    /// Record the file's length.
     pub fn duration(&mut self, d: f64) {
         if d > 0.0 {
             self.duration = Some(d);
         }
     }
 
+    /// The length, once known.
     pub fn duration_value(&self) -> Option<f64> {
         self.duration
     }
 
+    /// The file played to the end.
     pub fn eof(&mut self) {
         self.eof = true;
     }
@@ -106,22 +115,41 @@ impl Tracker {
     }
 }
 
+/// Progress reports from a playback session.
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     /// First position report: playback is running. (mpv's own `file-loaded`
     /// can fire before our IPC connection exists, so it isn't used.)
     Started,
-    Progress { position: f64, duration: Option<f64> },
-    Finished { position: f64, duration: Option<f64>, watched: bool },
+    /// Periodic position update.
+    Progress {
+        /// Playback position in seconds.
+        position: f64,
+        /// Length in seconds, once known.
+        duration: Option<f64>,
+    },
+    /// Playback ended; progress has been saved.
+    Finished {
+        /// Playback position in seconds.
+        position: f64,
+        /// Length in seconds, once known.
+        duration: Option<f64>,
+        /// Watched to the end (or marked watched).
+        watched: bool,
+    },
 }
 
+/// Launches external mpv.
 #[derive(Debug, Clone)]
 pub struct Player {
+    /// mpv program.
     pub mpv: String,
+    /// Extra mpv arguments.
     pub args: Vec<String>,
 }
 
 impl Player {
+    /// mpv program and arguments from the config.
     pub fn from_config(cfg: &Config) -> Self {
         Player { mpv: cfg.mpv_path.clone(), args: cfg.mpv_args.clone() }
     }
@@ -293,7 +321,8 @@ mod tests {
     fn tracker_saves_only_what_played() {
         use crate::db::queries::{self, MovieRecord};
         let conn = crate::db::open_in_memory().unwrap();
-        let id = queries::find_or_create_movie(&conn, &MovieRecord { title: "M".into(), ..Default::default() }).unwrap();
+        let id =
+            queries::find_or_create_movie(&conn, &MovieRecord { title: "M".into(), ..Default::default() }).unwrap();
         let target = WatchTarget::Movie(id);
 
         let f = Tracker::new(target.clone()).finish(&conn).unwrap();
@@ -330,7 +359,8 @@ mod tests {
     #[ignore = "needs mpv"]
     fn real_mpv_resume_and_watched() {
         let conn = crate::db::open_in_memory().unwrap();
-        let m = queries::find_or_create_movie(&conn, &MovieRecord { title: "Test".into(), ..Default::default() }).unwrap();
+        let m =
+            queries::find_or_create_movie(&conn, &MovieRecord { title: "Test".into(), ..Default::default() }).unwrap();
         let target = WatchTarget::Movie(m);
         let headless = vec!["--vo=null".into(), "--ao=null".into(), "--really-quiet".into()];
         let clip = std::env::temp_dir().join(format!("marquee-test-{}.mkv", std::process::id()));

@@ -20,8 +20,8 @@ use eframe::egui;
 use marquee_core::config::{self, Config, LibraryKind, PlayerMode};
 use marquee_core::db::watch::{self, WatchTarget};
 use marquee_core::db::{self, queries};
-use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
 use marquee_core::model::{MovieDetail, MovieRow, PlaylistDetail, PlaylistRow, ShowDetail, ShowRow};
+use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
 use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
 use marquee_core::watcher;
@@ -35,7 +35,10 @@ pub struct Library {
 
 pub enum FromBackend {
     /// Config could not be loaded; the UI explains what to do.
-    NoConfig { path: PathBuf, message: String },
+    NoConfig {
+        path: PathBuf,
+        message: String,
+    },
     Library(Library),
     Movie(Option<Box<MovieDetail>>),
     Show(Option<Box<ShowDetail>>),
@@ -62,16 +65,27 @@ pub enum FromBackend {
     /// A watched flag changed. Reload what's on screen.
     WatchChanged,
     /// Fix-match search results for request `seq`.
-    SearchResults { seq: u64, result: Result<Vec<Hit>, String> },
+    SearchResults {
+        seq: u64,
+        result: Result<Vec<Hit>, String>,
+    },
     /// A fix-match finished. `result` is the surviving row id (differs from
     /// `old_id` when merged into an existing entry).
-    Fixed { shows: bool, old_id: i64, title: String, result: Result<i64, String> },
+    Fixed {
+        shows: bool,
+        old_id: i64,
+        title: String,
+        result: Result<i64, String>,
+    },
     /// The configured library folders (at startup and after every change).
     Libraries(Vec<config::Library>),
     /// Adding/removing a library folder failed.
     FolderError(String),
     /// Folder watcher is running (`dirs` watched).
-    Watching { dirs: usize, warnings: Vec<String> },
+    Watching {
+        dirs: usize,
+        warnings: Vec<String>,
+    },
     /// The config file's own settings (sent at startup and after every save).
     Settings(Box<SettingsInfo>),
     /// Saving settings finished.
@@ -109,7 +123,12 @@ pub enum SyncJob {
     Sync,
     /// The folder watcher saw `events` relevant changes.
     Changed(usize),
-    Fix { shows: bool, id: i64, tmdb_id: u32, title: String },
+    Fix {
+        shows: bool,
+        id: i64,
+        tmdb_id: u32,
+        title: String,
+    },
     /// Library folders changed: use this config from now on, then sync.
     Reconfigure(Box<Config>),
     /// Try again on items TMDB couldn't match before.
@@ -129,24 +148,61 @@ pub enum ToReader {
     Movie(i64),
     Show(i64),
     /// Resolve a file (resume point, title) and play it per the config.
-    Play { file_id: i64, from_start: bool },
+    Play {
+        file_id: i64,
+        from_start: bool,
+    },
     /// Spawn external mpv (embedded player unavailable).
     PlayExternal(PlayRequest),
-    SetWatched { target: WatchTarget, watched: bool },
-    SetFavorite { show: bool, id: i64, favorite: bool },
+    SetWatched {
+        target: WatchTarget,
+        watched: bool,
+    },
+    SetFavorite {
+        show: bool,
+        id: i64,
+        favorite: bool,
+    },
     LoadPlaylists,
     Playlist(i64),
     /// New playlist, optionally starting with a movie.
-    CreatePlaylist { name: String, movie: Option<i64> },
-    RenamePlaylist { id: i64, name: String },
+    CreatePlaylist {
+        name: String,
+        movie: Option<i64>,
+    },
+    RenamePlaylist {
+        id: i64,
+        name: String,
+    },
     DeletePlaylist(i64),
-    AddToPlaylist { playlist: i64, movie: i64 },
-    RemoveFromPlaylist { playlist: i64, movie: i64 },
-    MoveInPlaylist { playlist: i64, movie: i64, to: usize },
+    AddToPlaylist {
+        playlist: i64,
+        movie: i64,
+    },
+    RemoveFromPlaylist {
+        playlist: i64,
+        movie: i64,
+    },
+    MoveInPlaylist {
+        playlist: i64,
+        movie: i64,
+        to: usize,
+    },
     /// "Play all": play `next` if `after` (just played) was watched to the end.
-    ContinueQueue { after: i64, next: i64 },
-    Search { shows: bool, query: String, year: Option<u16>, seq: u64 },
-    AddLibrary { path: PathBuf, kind: LibraryKind },
+    ContinueQueue {
+        after: i64,
+        next: i64,
+    },
+    Search {
+        shows: bool,
+        query: String,
+        year: Option<u16>,
+        seq: u64,
+    },
+    AddLibrary {
+        path: PathBuf,
+        kind: LibraryKind,
+    },
     RemoveLibrary(PathBuf),
     SaveSettings(Box<Config>),
     TestKey(String),
@@ -270,14 +326,19 @@ fn reader_main(
     let lookup = {
         let (tx, rx) = mpsc::channel();
         let (n, c) = (notify.clone(), cfg.clone());
-        thread::Builder::new().name("marquee-lookup".into()).spawn(move || lookup_main(n, c, rx)).expect("spawn lookup thread");
+        thread::Builder::new()
+            .name("marquee-lookup".into())
+            .spawn(move || lookup_main(n, c, rx))
+            .expect("spawn lookup thread");
         tx
     };
 
     let playing = Arc::new(AtomicBool::new(false));
     for cmd in commands {
         match cmd {
-            ToReader::Play { file_id, from_start } => play_file(&notify, &conn, &cfg, &db_path, &playing, file_id, from_start),
+            ToReader::Play { file_id, from_start } => {
+                play_file(&notify, &conn, &cfg, &db_path, &playing, file_id, from_start)
+            }
             ToReader::PlayExternal(req) => play_external(&notify, &cfg, &db_path, &playing, req),
             ToReader::SetWatched { target, watched } => match watch::set_watched(&conn, &target, watched) {
                 Ok(()) => notify.send(FromBackend::WatchChanged),
@@ -376,7 +437,8 @@ fn reader_main(
                 edit(&notify, &conn, queries::move_in_playlist(&conn, playlist, movie, to));
             }
             ToReader::ContinueQueue { after, next } => {
-                let finished = watch::playable(&conn, after).ok().flatten().and_then(|p| p.state).is_some_and(|s| s.watched);
+                let finished =
+                    watch::playable(&conn, after).ok().flatten().and_then(|p| p.state).is_some_and(|s| s.watched);
                 if finished {
                     play_file(&notify, &conn, &cfg, &db_path, &playing, next, false);
                 } else {
@@ -448,7 +510,13 @@ fn edit(notify: &Notify, conn: &Connection, result: marquee_core::Result<()>) {
 }
 
 /// External mpv on its own thread (one at a time).
-fn play_external(notify: &Notify, cfg: &Config, db_path: &std::path::Path, playing: &Arc<AtomicBool>, req: PlayRequest) {
+fn play_external(
+    notify: &Notify,
+    cfg: &Config,
+    db_path: &std::path::Path,
+    playing: &Arc<AtomicBool>,
+    req: PlayRequest,
+) {
     if playing.swap(true, Ordering::AcqRel) {
         notify.send(FromBackend::Playing("Already playing — close mpv first".into()));
         return;
@@ -683,7 +751,11 @@ fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiv
         }
         if sync || changed.is_some() {
             if let Some(n) = changed.filter(|_| !sync) {
-                let what = if n == usize::MAX { "Library folders changed".into() } else { format!("{n} change(s) in library folders") };
+                let what = if n == usize::MAX {
+                    "Library folders changed".into()
+                } else {
+                    format!("{n} change(s) in library folders")
+                };
                 notify.send(FromBackend::Status(format!("{what} — syncing…")));
             }
             let summary = sync_once(&notify, &cfg, &mut conn, &rt, ctx.as_ref());

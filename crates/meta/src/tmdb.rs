@@ -330,8 +330,7 @@ impl Tmdb {
 
     /// Resolve an IMDb id to a TMDB (movie id, tv id).
     pub async fn find_imdb(&self, imdb_id: &str) -> Result<(Option<u32>, Option<u32>), TmdbError> {
-        let r: FindResults =
-            self.get(&format!("/find/{imdb_id}"), &[("external_source", "imdb_id".into())]).await?;
+        let r: FindResults = self.get(&format!("/find/{imdb_id}"), &[("external_source", "imdb_id".into())]).await?;
         Ok((r.movie_results.first().map(|m| m.id), r.tv_results.first().map(|t| t.id)))
     }
 
@@ -359,9 +358,8 @@ impl Tmdb {
 fn backoff(attempt: u32) -> Duration {
     // 0.5s, 1s, 2s, 4s (+ up to 25% jitter so parallel tasks don't retry in lockstep)
     let base = 500u64 << (attempt - 1).min(4);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos() as u64);
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64);
     Duration::from_millis(base + nanos % (base / 4 + 1))
 }
 

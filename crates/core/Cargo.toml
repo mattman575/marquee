@@ -3,6 +3,9 @@ name = "marquee-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "marquee library core: scanner, filename parser, SQLite store, playback tracking"
 
 [dependencies]
 directories = "6.0.0"

@@ -3,6 +3,9 @@ name = "marquee-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "marquee desktop app: poster grid, detail pages and embedded mpv playback"
 
 [[bin]]
 name = "marquee-gui"

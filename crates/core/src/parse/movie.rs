@@ -6,9 +6,8 @@ use super::MovieGuess;
 use super::clean::{clean_title, tmdb_hint};
 
 /// "Movie (2010) - cd1", "Movie.part2", "Movie disc 1".
-static PART_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[ ._-]*[\[(]?(?:cd|dvd|disc|disk|part|pt)[ ._-]?\d{1,2}[\])]?$").unwrap()
-});
+static PART_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[ ._-]*[\[(]?(?:cd|dvd|disc|disk|part|pt)[ ._-]?\d{1,2}[\])]?$").unwrap());
 
 /// `dir` is the folder directly containing the file (None if it sits in the library root).
 pub fn parse(dir: Option<&str>, stem: &str) -> Option<MovieGuess> {

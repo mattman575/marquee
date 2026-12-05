@@ -8,38 +8,37 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
 use crate::model::{
-    CastMember, EpisodeDetail, EpisodeRow, FileRow, MovieDetail, MovieRow, PlaylistDetail, PlaylistItem,
-    PlaylistRow, SeasonDetail, ShowDetail, ShowRow, Stats, WatchState,
+    CastMember, EpisodeDetail, EpisodeRow, FileRow, MovieDetail, MovieRow, PlaylistDetail, PlaylistItem, PlaylistRow,
+    SeasonDetail, ShowDetail, ShowRow, Stats, WatchState,
 };
-use crate::quality::MediaInfo;
 use crate::parse::clean::{normalize, sort_key};
+use crate::quality::MediaInfo;
 
+/// Current unix time in seconds.
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- files
 
+/// A file row as the scanner diffs it against disk.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownFile {
+    /// Row id.
     pub id: i64,
+    /// Size in bytes.
     pub size: i64,
+    /// Modification time (unix seconds).
     pub mtime: i64,
+    /// Not seen on disk at the last scan.
     pub missing: bool,
 }
 
 /// Fingerprints of every file recorded under `root`, in one query.
 pub fn known_files(conn: &Connection, root: &str) -> Result<HashMap<String, KnownFile>> {
-    let mut stmt =
-        conn.prepare("SELECT path, id, size, mtime, missing FROM files WHERE library_root = ?1")?;
+    let mut stmt = conn.prepare("SELECT path, id, size, mtime, missing FROM files WHERE library_root = ?1")?;
     let rows = stmt.query_map([root], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            KnownFile { id: r.get(1)?, size: r.get(2)?, mtime: r.get(3)?, missing: r.get(4)? },
-        ))
+        Ok((r.get::<_, String>(0)?, KnownFile { id: r.get(1)?, size: r.get(2)?, mtime: r.get(3)?, missing: r.get(4)? }))
     })?;
     let mut map = HashMap::new();
     for row in rows {
@@ -49,6 +48,7 @@ pub fn known_files(conn: &Connection, root: &str) -> Result<HashMap<String, Know
     Ok(map)
 }
 
+/// Insert or update a file row by path; returns its id.
 pub fn upsert_file(
     conn: &Connection,
     path: &str,
@@ -70,11 +70,10 @@ pub fn upsert_file(
     Ok(id)
 }
 
+/// Replace the episodes a file holds.
 pub fn set_file_episodes(conn: &Connection, file_id: i64, episode_ids: &[i64]) -> Result<()> {
     conn.prepare_cached("DELETE FROM file_episodes WHERE file_id = ?1")?.execute([file_id])?;
-    let mut ins = conn.prepare_cached(
-        "INSERT OR IGNORE INTO file_episodes (file_id, episode_id) VALUES (?1, ?2)",
-    )?;
+    let mut ins = conn.prepare_cached("INSERT OR IGNORE INTO file_episodes (file_id, episode_id) VALUES (?1, ?2)")?;
     for ep in episode_ids {
         ins.execute([file_id, *ep])?;
     }
@@ -87,6 +86,7 @@ pub fn hide_library_root(conn: &Connection, root: &str) -> Result<usize> {
     Ok(conn.execute("UPDATE files SET missing = 1 WHERE library_root = ?1 AND missing = 0", [root])?)
 }
 
+/// Mark files missing (or present again).
 pub fn set_missing(conn: &Connection, ids: &[i64], missing: bool) -> Result<()> {
     let mut stmt = conn.prepare_cached("UPDATE files SET missing = ?2 WHERE id = ?1")?;
     for id in ids {
@@ -97,14 +97,22 @@ pub fn set_missing(conn: &Connection, ids: &[i64], missing: bool) -> Result<()> 
 
 // ---------------------------------------------------------------- movies
 
+/// What the scanner knows about a movie before matching.
 #[derive(Debug, Clone, Default)]
 pub struct MovieRecord {
+    /// Display title.
     pub title: String,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// TMDB id, once known.
     pub tmdb_id: Option<u32>,
+    /// IMDb id ("tt0113277"), once known.
     pub imdb_id: Option<String>,
+    /// Plot summary.
     pub overview: Option<String>,
+    /// Local poster sidecar path, if any.
     pub poster_path: Option<String>,
+    /// Local fanart sidecar path, if any.
     pub fanart_path: Option<String>,
 }
 
@@ -120,10 +128,8 @@ pub fn find_or_create_movie(conn: &Connection, rec: &MovieRecord) -> Result<i64>
 
     let mut existing: Option<i64> = None;
     if let Some(t) = tmdb {
-        existing = conn
-            .prepare_cached("SELECT id FROM movies WHERE tmdb_id = ?1")?
-            .query_row([t], |r| r.get(0))
-            .optional()?;
+        existing =
+            conn.prepare_cached("SELECT id FROM movies WHERE tmdb_id = ?1")?.query_row([t], |r| r.get(0)).optional()?;
     }
     if existing.is_none() {
         existing = conn
@@ -174,15 +180,24 @@ pub fn find_or_create_movie(conn: &Connection, rec: &MovieRecord) -> Result<i64>
 
 // ---------------------------------------------------------------- shows
 
+/// What the scanner knows about a show before matching.
 #[derive(Debug, Clone, Default)]
 pub struct ShowRecord {
+    /// Display title.
     pub title: String,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// Show folder, if the files live in one.
     pub folder_path: Option<String>,
+    /// TMDB id, once known.
     pub tmdb_id: Option<u32>,
+    /// IMDb id ("tt0113277"), once known.
     pub imdb_id: Option<String>,
+    /// Plot summary.
     pub overview: Option<String>,
+    /// Local poster sidecar path, if any.
     pub poster_path: Option<String>,
+    /// Local fanart sidecar path, if any.
     pub fanart_path: Option<String>,
 }
 
@@ -202,10 +217,8 @@ pub fn find_or_create_show(conn: &Connection, rec: &ShowRecord) -> Result<i64> {
         None => None,
     };
     if let (None, Some(t)) = (existing, tmdb) {
-        existing = conn
-            .prepare_cached("SELECT id FROM shows WHERE tmdb_id = ?1")?
-            .query_row([t], |r| r.get(0))
-            .optional()?;
+        existing =
+            conn.prepare_cached("SELECT id FROM shows WHERE tmdb_id = ?1")?.query_row([t], |r| r.get(0)).optional()?;
     }
     if existing.is_none() {
         existing = conn
@@ -274,6 +287,7 @@ pub fn find_or_create_show(conn: &Connection, rec: &ShowRecord) -> Result<i64> {
     Ok(id)
 }
 
+/// Season row id, created if needed.
 pub fn find_or_create_season(conn: &Connection, show_id: i64, number: u32) -> Result<i64> {
     let id = conn
         .prepare_cached(
@@ -285,12 +299,8 @@ pub fn find_or_create_season(conn: &Connection, show_id: i64, number: u32) -> Re
     Ok(id)
 }
 
-pub fn find_or_create_episode(
-    conn: &Connection,
-    season_id: i64,
-    number: u32,
-    title: Option<&str>,
-) -> Result<i64> {
+/// Episode row id, created if needed (a title fills an empty one).
+pub fn find_or_create_episode(conn: &Connection, season_id: i64, number: u32, title: Option<&str>) -> Result<i64> {
     let id = conn
         .prepare_cached(
             "INSERT INTO episodes (season_id, episode_number, title) VALUES (?1, ?2, ?3)
@@ -313,6 +323,7 @@ pub fn parser_version(conn: &Connection, root: &str) -> Result<u32> {
     Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// Record that every file under `root` was read by parser version `v`.
 pub fn set_parser_version(conn: &Connection, root: &str, v: u32) -> Result<()> {
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('parser_version:' || ?1, ?2)
@@ -322,6 +333,7 @@ pub fn set_parser_version(conn: &Connection, root: &str, v: u32) -> Result<()> {
     Ok(())
 }
 
+/// Delete file rows (their episode links go with them).
 pub fn delete_files(conn: &Connection, ids: &[i64]) -> Result<()> {
     let mut stmt = conn.prepare_cached("DELETE FROM files WHERE id = ?1")?;
     for id in ids {
@@ -363,6 +375,7 @@ pub fn prune_regrouped(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Delete unmatched items, episodes and seasons that no file or watch state refers to.
 pub fn prune_orphans(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DELETE FROM movies WHERE match_state = 'unmatched'
@@ -453,10 +466,17 @@ pub fn parse_cast(text: Option<&str>) -> Vec<CastMember> {
         .collect()
 }
 
+/// Encode a cast list for the `cast_list` column.
 pub fn format_cast(cast: &[CastMember]) -> Option<String> {
     let text = cast
         .iter()
-        .map(|c| format!("{}\t{}", c.name.replace(['\t', '\n'], " "), c.character.as_deref().unwrap_or("").replace(['\t', '\n'], " ")))
+        .map(|c| {
+            format!(
+                "{}\t{}",
+                c.name.replace(['\t', '\n'], " "),
+                c.character.as_deref().unwrap_or("").replace(['\t', '\n'], " ")
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     (!text.is_empty()).then_some(text)
@@ -505,6 +525,7 @@ pub fn list_shows(conn: &Connection) -> Result<Vec<ShowRow>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Episodes of a show with present files.
 pub fn list_episodes(conn: &Connection, show_id: i64) -> Result<Vec<EpisodeRow>> {
     let mut stmt = conn.prepare(
         "SELECT se.show_id, se.season_number, e.episode_number, e.title, COUNT(f.id)
@@ -697,6 +718,7 @@ pub fn list_unknown_files(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Library counts.
 pub fn stats(conn: &Connection) -> Result<Stats> {
     Ok(conn.query_row(
         "SELECT
@@ -729,6 +751,7 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
 
 // ---------------------------------------------------------------- favorites
 
+/// Mark a movie (`show = false`) or show as a favorite or not.
 pub fn set_favorite(conn: &Connection, show: bool, id: i64, favorite: bool) -> Result<()> {
     let table = if show { "shows" } else { "movies" };
     conn.execute(&format!("UPDATE {table} SET favorite = ?2 WHERE id = ?1"), params![id, favorite])?;
@@ -744,6 +767,7 @@ pub fn unprobed_files(conn: &Connection, movie_id: i64) -> Result<Vec<(i64, Stri
     Ok(stmt.query_map([movie_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Store what ffprobe found for a file.
 pub fn store_media(conn: &Connection, file_id: i64, m: &MediaInfo) -> Result<()> {
     conn.execute(
         "UPDATE files SET width = ?2, height = ?3, video_codec = ?4, hdr = ?5, audio_codec = ?6,
@@ -756,6 +780,7 @@ pub fn store_media(conn: &Connection, file_id: i64, m: &MediaInfo) -> Result<()>
 
 // ---------------------------------------------------------------- playlists
 
+/// Every playlist, by name.
 pub fn list_playlists(conn: &Connection) -> Result<Vec<PlaylistRow>> {
     let mut stmt = conn.prepare(
         "SELECT p.id, p.name, COUNT(i.movie_id) FROM playlists p
@@ -775,6 +800,7 @@ pub fn list_playlists(conn: &Connection) -> Result<Vec<PlaylistRow>> {
     Ok(rows)
 }
 
+/// A playlist and its movies in order.
 pub fn playlist_detail(conn: &Connection, id: i64) -> Result<Option<PlaylistDetail>> {
     let name: Option<String> =
         conn.query_row("SELECT name FROM playlists WHERE id = ?1", [id], |r| r.get(0)).optional()?;
@@ -811,6 +837,7 @@ fn clean_name(name: &str) -> Result<String> {
     Ok(name.chars().take(200).collect())
 }
 
+/// New playlist; returns its id. The name must not be blank.
 pub fn create_playlist(conn: &Connection, name: &str) -> Result<i64> {
     let name = clean_name(name)?;
     Ok(conn.query_row(
@@ -820,11 +847,13 @@ pub fn create_playlist(conn: &Connection, name: &str) -> Result<i64> {
     )?)
 }
 
+/// Rename a playlist.
 pub fn rename_playlist(conn: &Connection, id: i64, name: &str) -> Result<()> {
     conn.execute("UPDATE playlists SET name = ?2 WHERE id = ?1", params![id, clean_name(name)?])?;
     Ok(())
 }
 
+/// Delete a playlist (the movies stay).
 pub fn delete_playlist(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM playlists WHERE id = ?1", [id])?;
     Ok(())
@@ -840,6 +869,7 @@ pub fn add_to_playlist(conn: &Connection, playlist: i64, movie: i64) -> Result<(
     Ok(())
 }
 
+/// Take a movie out of a playlist.
 pub fn remove_from_playlist(conn: &Connection, playlist: i64, movie: i64) -> Result<()> {
     conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?1 AND movie_id = ?2", params![playlist, movie])?;
     Ok(())

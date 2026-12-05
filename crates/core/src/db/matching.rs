@@ -4,20 +4,28 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::queries::{find_or_create_episode, find_or_create_season, format_cast, now};
-use crate::model::CastMember;
 use crate::Result;
+use crate::model::CastMember;
 use crate::parse::clean::sort_key;
 
 // ---------------------------------------------------------------- jobs
 
+/// A movie that needs the network (see `pending_movies`).
 #[derive(Debug, Clone)]
 pub struct MovieJob {
+    /// Row id.
     pub id: i64,
+    /// Display title.
     pub title: String,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// TMDB id, once known.
     pub tmdb_id: Option<u32>,
+    /// IMDb id ("tt0113277"), once known.
     pub imdb_id: Option<String>,
+    /// Local poster sidecar, if the folder has one.
     pub local_poster: Option<String>,
+    /// Local fanart sidecar, if the folder has one.
     pub local_fanart: Option<String>,
     /// Already matched: only the newer details (credits, ratings…) are missing.
     pub matched: bool,
@@ -25,14 +33,22 @@ pub struct MovieJob {
     pub needs_details: bool,
 }
 
+/// A show that needs the network (see `pending_shows`).
 #[derive(Debug, Clone)]
 pub struct ShowJob {
+    /// Row id.
     pub id: i64,
+    /// Display title.
     pub title: String,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// TMDB id, once known.
     pub tmdb_id: Option<u32>,
+    /// IMDb id ("tt0113277"), once known.
     pub imdb_id: Option<String>,
+    /// Local poster sidecar, if the folder has one.
     pub local_poster: Option<String>,
+    /// Local fanart sidecar, if the folder has one.
     pub local_fanart: Option<String>,
     /// Fetch show details (+ show art). False when only new episodes need metadata.
     pub fetch_details: bool,
@@ -152,8 +168,9 @@ pub fn refreshable_shows(conn: &Connection, title_filter: Option<&str>, all: boo
            AND (?2 IS NULL OR title LIKE '%' || ?2 || '%')
          ORDER BY sort_title"
     ))?;
-    let mut jobs: Vec<ShowJob> =
-        stmt.query_map(params![all || title_filter.is_some(), title_filter], show_job_from_row)?.collect::<rusqlite::Result<_>>()?;
+    let mut jobs: Vec<ShowJob> = stmt
+        .query_map(params![all || title_filter.is_some(), title_filter], show_job_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
     for job in &mut jobs {
         job.seasons = show_seasons(conn, job.id, false)?;
     }
@@ -185,20 +202,25 @@ pub fn movie_job(conn: &Connection, id: i64) -> Result<Option<MovieJob>> {
 
 /// Job for re-matching one show: details plus every local season.
 pub fn show_job(conn: &Connection, id: i64) -> Result<Option<ShowJob>> {
-    let job = conn
-        .query_row(&format!("SELECT {SHOW_COLS} FROM shows WHERE id = ?1"), [id], show_job_from_row)
-        .optional()?;
+    let job =
+        conn.query_row(&format!("SELECT {SHOW_COLS} FROM shows WHERE id = ?1"), [id], show_job_from_row).optional()?;
     let Some(mut job) = job else { return Ok(None) };
     job.seasons = show_seasons(conn, id, false)?;
     Ok(Some(job))
 }
 
+/// A movie or show found by title (see `find_items`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemRef {
+    /// Row id.
     pub id: i64,
+    /// Display title.
     pub title: String,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// TMDB id, once known.
     pub tmdb_id: Option<u32>,
+    /// `unmatched`, `matched`, `manual` or `failed`.
     pub match_state: String,
 }
 
@@ -231,85 +253,140 @@ pub fn find_items(conn: &Connection, shows: bool, query: &str) -> Result<Vec<Ite
 
 // ---------------------------------------------------------------- results
 
+/// Everything a TMDB (and OMDb) lookup gives for a movie.
 #[derive(Debug, Clone, Default)]
 pub struct MovieMeta {
+    /// TMDB id, once known.
     pub tmdb_id: u32,
+    /// Display title.
     pub title: String,
+    /// Title in the original language, when it differs.
     pub original_title: Option<String>,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// Plot summary.
     pub overview: Option<String>,
+    /// Marketing tagline.
     pub tagline: Option<String>,
+    /// Runtime in minutes.
     pub runtime_min: Option<u32>,
+    /// Genres, ", "-joined.
     pub genres: Option<String>,
+    /// TMDB user rating out of 10.
     pub rating: Option<f64>,
+    /// Release date, `YYYY-MM-DD`.
     pub release_date: Option<String>,
+    /// IMDb id ("tt0113277"), once known.
     pub imdb_id: Option<String>,
+    /// TMDB image path of the poster ("/abc.jpg").
     pub tmdb_poster: Option<String>,
+    /// TMDB image path of the backdrop.
     pub tmdb_fanart: Option<String>,
     /// "PG-13" (for the configured country).
     pub certification: Option<String>,
+    /// Directors, ", "-joined.
     pub directors: Option<String>,
+    /// Writers, ", "-joined.
     pub writers: Option<String>,
+    /// Production companies, ", "-joined.
     pub studios: Option<String>,
+    /// Cast in billing order.
     pub cast: Vec<CastMember>,
+    /// Original language (English name).
     pub language: Option<String>,
+    /// TMDB keywords (shown as tags), ", "-joined.
     pub keywords: Option<String>,
     /// From OMDb. None = not asked (no key, or a network error: ask again next time);
     /// Some with all fields None = asked, OMDb has nothing.
     pub ratings: Option<MovieRatings>,
 }
 
+/// Critic and audience scores from OMDb.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MovieRatings {
     /// Rotten Tomatoes Tomatometer, percent.
     pub rt_score: Option<u8>,
+    /// IMDb user rating out of 10.
     pub imdb_rating: Option<f64>,
+    /// Metacritic score, 0–100.
     pub metascore: Option<u8>,
     /// MPAA rating as OMDb has it; used when TMDB has no certification.
     pub rated: Option<String>,
 }
 
+/// Everything a TMDB lookup gives for a show.
 #[derive(Debug, Clone, Default)]
 pub struct ShowMeta {
+    /// TMDB id, once known.
     pub tmdb_id: u32,
+    /// Display title.
     pub title: String,
+    /// Title in the original language, when it differs.
     pub original_title: Option<String>,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// Plot summary.
     pub overview: Option<String>,
+    /// TMDB status ("Returning Series", "Ended"…).
     pub status: Option<String>,
+    /// Genres, ", "-joined.
     pub genres: Option<String>,
+    /// TMDB user rating out of 10.
     pub rating: Option<f64>,
+    /// First air date, `YYYY-MM-DD`.
     pub first_air_date: Option<String>,
+    /// IMDb id ("tt0113277"), once known.
     pub imdb_id: Option<String>,
+    /// TMDB image path of the poster ("/abc.jpg").
     pub tmdb_poster: Option<String>,
+    /// TMDB image path of the backdrop.
     pub tmdb_fanart: Option<String>,
 }
 
+/// TMDB metadata for one season.
 #[derive(Debug, Clone, Default)]
 pub struct SeasonMeta {
+    /// Season or episode number (season 0 = specials).
     pub number: u32,
+    /// Display title.
     pub title: Option<String>,
+    /// Plot summary.
     pub overview: Option<String>,
+    /// Air date, `YYYY-MM-DD`.
     pub air_date: Option<String>,
+    /// TMDB image path of the poster ("/abc.jpg").
     pub tmdb_poster: Option<String>,
+    /// Image-cache stem of the poster (see `images`).
     pub poster_cache: Option<String>,
+    /// Episodes, in order.
     pub episodes: Vec<EpisodeMeta>,
 }
 
+/// TMDB metadata for one episode.
 #[derive(Debug, Clone, Default)]
 pub struct EpisodeMeta {
+    /// Season or episode number (season 0 = specials).
     pub number: u32,
+    /// Display title.
     pub title: Option<String>,
+    /// Plot summary.
     pub overview: Option<String>,
+    /// Air date, `YYYY-MM-DD`.
     pub air_date: Option<String>,
+    /// Runtime in minutes.
     pub runtime_min: Option<u32>,
+    /// TMDB image path of the episode still.
     pub tmdb_still: Option<String>,
+    /// Image-cache stem of the episode still.
     pub still_cache: Option<String>,
 }
 
+/// Image-cache stems written for an item (None = nothing new).
 #[derive(Debug, Clone, Default)]
 pub struct ArtCache {
+    /// Cached poster stem.
     pub poster: Option<String>,
+    /// Cached backdrop stem.
     pub fanart: Option<String>,
 }
 
@@ -396,6 +473,7 @@ pub fn record_movie_failure(conn: &Connection, id: i64, state: &str, error: &str
     Ok(())
 }
 
+/// Show version of `record_movie_failure`.
 pub fn record_show_failure(conn: &Connection, id: i64, state: &str, error: &str, art: &ArtCache) -> Result<()> {
     conn.execute(
         "UPDATE shows SET match_state = ?2, match_error = ?3, match_attempted_at = ?4,
@@ -467,10 +545,9 @@ pub fn apply_show_match(
     )?;
     for s in seasons {
         let season_id: Option<i64> = upd_season
-            .query_row(
-                params![target, s.number, s.title, s.overview, s.air_date, s.tmdb_poster, s.poster_cache],
-                |r| r.get(0),
-            )
+            .query_row(params![target, s.number, s.title, s.overview, s.air_date, s.tmdb_poster, s.poster_cache], |r| {
+                r.get(0)
+            })
             .optional()?;
         let Some(season_id) = season_id else { continue };
         for e in &s.episodes {
@@ -610,15 +687,22 @@ pub fn merge_show(conn: &Connection, from: i64, into: i64) -> Result<()> {
 
 // ---------------------------------------------------------------- reads
 
+/// An item TMDB matching could not resolve (or has not tried yet).
 #[derive(Debug, Clone)]
 pub struct UnmatchedRow {
+    /// "movie" or "show".
     pub kind: &'static str,
+    /// Display title.
     pub title: String,
+    /// Release / first-air year.
     pub year: Option<u16>,
+    /// Match state.
     pub state: String,
+    /// Last matching error, if any.
     pub error: Option<String>,
 }
 
+/// Unmatched and failed movies and shows, with their last error.
 pub fn list_unmatched(conn: &Connection) -> Result<Vec<UnmatchedRow>> {
     let mut stmt = conn.prepare(
         "SELECT 'movie', title, year, match_state, match_error, sort_title FROM movies m
@@ -653,8 +737,16 @@ mod tests {
     #[test]
     fn movie_match_merges_duplicate_tmdb_rows() {
         let conn = crate::db::open_in_memory().unwrap();
-        let a = queries::find_or_create_movie(&conn, &MovieRecord { title: "Se7en".into(), year: Some(1995), ..Default::default() }).unwrap();
-        let b = queries::find_or_create_movie(&conn, &MovieRecord { title: "Seven".into(), year: Some(1995), ..Default::default() }).unwrap();
+        let a = queries::find_or_create_movie(
+            &conn,
+            &MovieRecord { title: "Se7en".into(), year: Some(1995), ..Default::default() },
+        )
+        .unwrap();
+        let b = queries::find_or_create_movie(
+            &conn,
+            &MovieRecord { title: "Seven".into(), year: Some(1995), ..Default::default() },
+        )
+        .unwrap();
         assert_ne!(a, b);
         queries::upsert_file(&conn, "/m/a.mkv", 1, 1, "/m", Some(a)).unwrap();
         queries::upsert_file(&conn, "/m/b.mkv", 1, 1, "/m", Some(b)).unwrap();
@@ -686,7 +778,8 @@ mod tests {
         queries::upsert_file(&conn, "/m/heat2.mkv", 1, 1, "/m", Some(dup)).unwrap();
 
         // Matched before credits existed: queued once for details, not re-matched.
-        let mut meta = MovieMeta { tmdb_id: 949, title: "Heat".into(), imdb_id: Some("tt0113277".into()), ..Default::default() };
+        let mut meta =
+            MovieMeta { tmdb_id: 949, title: "Heat".into(), imdb_id: Some("tt0113277".into()), ..Default::default() };
         apply_movie_match(&conn, heat, &meta, &ArtCache::default()).unwrap();
         conn.execute("UPDATE movies SET details_fetched_at = NULL", []).unwrap();
         let jobs = pending_movies(&conn, false, false).unwrap();
@@ -707,7 +800,8 @@ mod tests {
         let jobs = pending_movies(&conn, false, true).unwrap();
         let job = jobs.iter().find(|j| j.id == heat).unwrap();
         assert!(job.matched && !job.needs_details);
-        let r = MovieRatings { rt_score: Some(88), imdb_rating: Some(8.3), metascore: Some(76), rated: Some("PG".into()) };
+        let r =
+            MovieRatings { rt_score: Some(88), imdb_rating: Some(8.3), metascore: Some(76), rated: Some("PG".into()) };
         apply_movie_ratings(&conn, heat, &r).unwrap();
         assert!(pending_movies(&conn, false, true).unwrap().iter().all(|j| j.id != heat));
 
@@ -744,9 +838,14 @@ mod tests {
     #[test]
     fn manual_rematch_replaces_wrong_match_and_sticks() {
         let conn = crate::db::open_in_memory().unwrap();
-        let id = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat".into(), year: Some(1995), ..Default::default() }).unwrap();
+        let id = queries::find_or_create_movie(
+            &conn,
+            &MovieRecord { title: "Heat".into(), year: Some(1995), ..Default::default() },
+        )
+        .unwrap();
         queries::upsert_file(&conn, "/m/heat.mkv", 1, 1, "/m", Some(id)).unwrap();
-        let wrong = MovieMeta { tmdb_id: 1, title: "Heat (1986)".into(), tagline: Some("x".into()), ..Default::default() };
+        let wrong =
+            MovieMeta { tmdb_id: 1, title: "Heat (1986)".into(), tagline: Some("x".into()), ..Default::default() };
         let art = ArtCache { poster: Some("movie/1_poster".into()), fanart: None };
         apply_movie_match(&conn, id, &wrong, &art).unwrap();
 
@@ -757,7 +856,8 @@ mod tests {
         assert!(pending_movies(&conn, true, false).unwrap().is_empty(), "manual matches are never auto-matched");
 
         // Fixing another row to the same TMDB id merges into the existing one.
-        let dup = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat 4K".into(), ..Default::default() }).unwrap();
+        let dup = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat 4K".into(), ..Default::default() })
+            .unwrap();
         queries::upsert_file(&conn, "/m/heat4k.mkv", 1, 1, "/m", Some(dup)).unwrap();
         assert_eq!(rematch_movie(&conn, dup, &right, &ArtCache::default()).unwrap(), id);
         assert_eq!(queries::movie_detail(&conn, id).unwrap().unwrap().files.len(), 2);
@@ -771,7 +871,8 @@ mod tests {
     #[test]
     fn manual_show_rematch_resets_episodes() {
         let conn = crate::db::open_in_memory().unwrap();
-        let show = queries::find_or_create_show(&conn, &ShowRecord { title: "Office".into(), ..Default::default() }).unwrap();
+        let show =
+            queries::find_or_create_show(&conn, &ShowRecord { title: "Office".into(), ..Default::default() }).unwrap();
         for ep in [1, 2] {
             let s = queries::find_or_create_season(&conn, show, 1).unwrap();
             let e = queries::find_or_create_episode(&conn, s, ep, None).unwrap();
@@ -780,7 +881,8 @@ mod tests {
         }
         let ep = |n: u32, t: &str| EpisodeMeta { number: n, title: Some(t.into()), ..Default::default() };
         let uk = ShowMeta { tmdb_id: 2996, title: "The Office".into(), ..Default::default() };
-        let s_uk = SeasonMeta { number: 1, episodes: vec![ep(1, "Downsize"), ep(2, "Work Experience")], ..Default::default() };
+        let s_uk =
+            SeasonMeta { number: 1, episodes: vec![ep(1, "Downsize"), ep(2, "Work Experience")], ..Default::default() };
         apply_show_match(&conn, show, Some(&uk), &ArtCache::default(), &[s_uk], &[1]).unwrap();
 
         let job = show_job(&conn, show).unwrap().unwrap();
@@ -798,7 +900,8 @@ mod tests {
     #[test]
     fn failed_movies_only_retried_on_request() {
         let conn = crate::db::open_in_memory().unwrap();
-        let id = queries::find_or_create_movie(&conn, &MovieRecord { title: "zzz".into(), ..Default::default() }).unwrap();
+        let id =
+            queries::find_or_create_movie(&conn, &MovieRecord { title: "zzz".into(), ..Default::default() }).unwrap();
         queries::upsert_file(&conn, "/m/z.mkv", 1, 1, "/m", Some(id)).unwrap();
         record_movie_failure(&conn, id, "failed", "no match", &ArtCache::default()).unwrap();
         assert!(pending_movies(&conn, false, false).unwrap().is_empty());
@@ -814,8 +917,14 @@ mod tests {
             let f = queries::upsert_file(&conn, path, 1, 1, "/tv", None).unwrap();
             queries::set_file_episodes(&conn, f, &[e]).unwrap();
         };
-        let a = queries::find_or_create_show(&conn, &ShowRecord { title: "The Office (US)".into(), ..Default::default() }).unwrap();
-        let b = queries::find_or_create_show(&conn, &ShowRecord { title: "The Office".into(), year: Some(2005), ..Default::default() }).unwrap();
+        let a =
+            queries::find_or_create_show(&conn, &ShowRecord { title: "The Office (US)".into(), ..Default::default() })
+                .unwrap();
+        let b = queries::find_or_create_show(
+            &conn,
+            &ShowRecord { title: "The Office".into(), year: Some(2005), ..Default::default() },
+        )
+        .unwrap();
         link(a, 1, 1, "/tv/a1");
         link(a, 1, 2, "/tv/a2");
         link(b, 1, 2, "/tv/b2"); // same episode, other version

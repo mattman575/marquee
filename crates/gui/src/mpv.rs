@@ -277,7 +277,11 @@ impl Mpv {
                         FORMAT_DOUBLE if !p.data.is_null() => Value::Double(*p.data.cast::<f64>()),
                         FORMAT_STRING if !p.data.is_null() => {
                             let s = *p.data.cast::<*const c_char>();
-                            Value::Str(if s.is_null() { String::new() } else { CStr::from_ptr(s).to_string_lossy().into_owned() })
+                            Value::Str(if s.is_null() {
+                                String::new()
+                            } else {
+                                CStr::from_ptr(s).to_string_lossy().into_owned()
+                            })
                         }
                         _ => Value::None,
                     };

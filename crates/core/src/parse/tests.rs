@@ -18,11 +18,7 @@ fn movie(kind: LibraryKind, path: &str, title: &str, year: Option<u16>) {
 fn ep(kind: LibraryKind, path: &str, show: &str, season: u32, episodes: &[u32]) -> EpisodeGuess {
     match parse(Path::new(path), kind) {
         Parsed::Episode(e) => {
-            assert_eq!(
-                (e.show.as_str(), e.season, e.episodes.as_slice()),
-                (show, season, episodes),
-                "path: {path}"
-            );
+            assert_eq!((e.show.as_str(), e.season, e.episodes.as_slice()), (show, season, episodes), "path: {path}");
             e
         }
         other => panic!("{path}: expected episode, got {other:?}"),
@@ -98,9 +94,7 @@ fn tmdb_tags() {
     assert_eq!(tmdb_hint("Heat (1995) [tmdbid-949]"), Some(949));
     assert_eq!(tmdb_hint("Heat (1995) {tmdb-949}"), Some(949));
     assert_eq!(tmdb_hint("Heat (1995) [imdbid-tt0113277]"), None);
-    let Parsed::Movie(m) = parse(Path::new("Heat (1995) [tmdbid-949]/Heat.mkv"), Movies) else {
-        panic!()
-    };
+    let Parsed::Movie(m) = parse(Path::new("Heat (1995) [tmdbid-949]/Heat.mkv"), Movies) else { panic!() };
     assert_eq!(m.tmdb_id, Some(949));
 }
 
@@ -199,7 +193,13 @@ fn tv_anime() {
     assert_eq!(e.title, None);
     ep(Tv, "[Group] Show - 05 [1080p].mkv", "Show", 1, &[5]);
     ep(Tv, "Show/[Group] Show - 05 [1080p].mkv", "Show", 1, &[5]);
-    ep(Tv, "[Erai-raws] Jujutsu Kaisen 2nd Season - 12 [1080p][Multiple Subtitle].mkv", "Jujutsu Kaisen 2nd Season", 1, &[12]);
+    ep(
+        Tv,
+        "[Erai-raws] Jujutsu Kaisen 2nd Season - 12 [1080p][Multiple Subtitle].mkv",
+        "Jujutsu Kaisen 2nd Season",
+        1,
+        &[12],
+    );
     ep(Tv, "[Group] Show S2 - 13v2 [720p].mkv", "Show", 2, &[13]);
     ep(Tv, "[Group] One Piece - 1071 [1080p].mkv", "One Piece", 1, &[1071]);
     ep(Tv, "Show/Season 2/[Group] Show - 03 [1080p].mkv", "Show", 2, &[3]);
@@ -246,39 +246,124 @@ fn normalize_and_sort() {
 #[test]
 fn season_folders_named_after_the_show() {
     let aot = "Shows/Attack On Titan";
-    ep(Mixed, &format!("{aot}/Attack on Titan Season 1/[Anime Time] Attack on Titan - 01.mkv"), "Attack On Titan", 1, &[1]);
-    let e = ep(Mixed, &format!("{aot}/Attack on Titan Season 2/[Anime Time] Attack on Titan - 26.mkv"), "Attack On Titan", 2, &[26]);
+    ep(Mixed, &format!("{aot}/Attack on Titan Season 1/[Group] Attack on Titan - 01.mkv"), "Attack On Titan", 1, &[1]);
+    let e = ep(
+        Mixed,
+        &format!("{aot}/Attack on Titan Season 2/[Group] Attack on Titan - 26.mkv"),
+        "Attack On Titan",
+        2,
+        &[26],
+    );
     assert_eq!(e.show_dir.as_deref(), Some(Path::new(aot)));
     assert!(e.season_dir.is_some(), "bare numbers in a season folder may be absolute");
-    ep(Mixed, "Shows/Fleabag (2016)/Fleabag Season 2   (1080p x265 10bit Joy)/Fleabag S02E03.mkv", "Fleabag", 2, &[3]);
-    ep(Mixed, "Shows/Kaguya-sama_Love Is War/Kaguya Sama - Love Is War Season 03/[SubsPlease] Kaguya-sama - 05.mkv", "Kaguya-sama Love Is War", 3, &[5]);
-    ep(Mixed, "Shows/Kaguya-sama_Love Is War/Kaguya Sama - Love Is War/[SubsPlease] Kaguya-sama - 05.mkv", "Kaguya-sama Love Is War", 1, &[5]);
-    ep(Mixed, "Shows/Saiki Kusuo no Psi-nan/Saiki Kusuo no Psi-nan 2/[HorribleSubs] Saiki Kusuo no Psi-nan 2 - 04.mkv", "Saiki Kusuo no Psi-nan", 2, &[4]);
-    ep(Mixed, "Shows/Frieren Beyond Journey's End/Season 2/[DB]Sousou no Frieren 2nd Season_-_01_(Dual Audio).mkv", "Frieren Beyond Journey's End", 2, &[1]);
-    ep(Mixed, "Shows/Mob Psycho 100/Season 2/[DB]Mob Psycho 100 II_-_01_(Dual Audio).mkv", "Mob Psycho 100", 2, &[1]);
+    ep(Mixed, "Shows/Fleabag (2016)/Fleabag Season 2   (1080p x265 10bit GRP)/Fleabag S02E03.mkv", "Fleabag", 2, &[3]);
+    ep(
+        Mixed,
+        "Shows/Kaguya-sama_Love Is War/Kaguya Sama - Love Is War Season 03/[Subs] Kaguya-sama - 05.mkv",
+        "Kaguya-sama Love Is War",
+        3,
+        &[5],
+    );
+    ep(
+        Mixed,
+        "Shows/Kaguya-sama_Love Is War/Kaguya Sama - Love Is War/[Subs] Kaguya-sama - 05.mkv",
+        "Kaguya-sama Love Is War",
+        1,
+        &[5],
+    );
+    ep(
+        Mixed,
+        "Shows/Saiki Kusuo no Psi-nan/Saiki Kusuo no Psi-nan 2/[Subs] Saiki Kusuo no Psi-nan 2 - 04.mkv",
+        "Saiki Kusuo no Psi-nan",
+        2,
+        &[4],
+    );
+    ep(
+        Mixed,
+        "Shows/Frieren Beyond Journey's End/Season 2/[Grp]Sousou no Frieren 2nd Season_-_01_(Dual Audio).mkv",
+        "Frieren Beyond Journey's End",
+        2,
+        &[1],
+    );
+    ep(Mixed, "Shows/Mob Psycho 100/Season 2/[Grp]Mob Psycho 100 II_-_01_(Dual Audio).mkv", "Mob Psycho 100", 2, &[1]);
 }
 
 #[test]
 fn season_tokens_and_whole_show_packs() {
-    let legion = "Shows/Legion (2017) S01-S03 (1080p HULU WEB-DL x265 10bit EAC3 5.1 Silence)";
-    let e = ep(Mixed, &format!("{legion}/Legion (2017) S02/Legion (2017) - S02E04 - Chapter 12.mkv"), "Legion", 2, &[4]);
+    let legion = "Shows/Legion (2017) S01-S03 (1080p HULU WEB-DL x265 10bit EAC3 5.1 GRP)";
+    let e =
+        ep(Mixed, &format!("{legion}/Legion (2017) S02/Legion (2017) - S02E04 - Chapter 12.mkv"), "Legion", 2, &[4]);
     assert_eq!(e.show_year, Some(2017));
     assert_eq!(e.show_dir.as_deref(), Some(Path::new(legion)));
-    ep(Mixed, "Shows/What If...? (2021)/What If… (2021) Season 2 S02 (1080p DSNP WEB-DL x265 HEVC 10bit EAC3 5.1 Silence)/What If… (2021) - S02E01.mkv", "What If ?", 2, &[1]);
-    ep(Mixed, "Shows/The Sopranos (1999) Season 1-6 S01-S06 (1080p BluRay x265 HEVC 10bit AAC 5.1 ImE)/Season 4/The Sopranos (1999) - S04E02.mkv", "The Sopranos", 4, &[2]);
-    ep(Mixed, "Shows/IT - Welcome to Derry - Season 1/IT - Welcome to Derry - S01E03.mkv", "IT - Welcome to Derry", 1, &[3]);
-    ep(Mixed, "Shows/Chainsaw man/Chainsaw.Man.S01.Complete.2022.1080p.WEBRip-Hodl/Chainsaw.Man.S01E05.mkv", "Chainsaw man", 1, &[5]);
-    ep(Mixed, "Shows/Jujutsu Kaisen (2020)/Jujutsu Kaisen (2020)/Season 3/[AniPlague] Jujutsu Kaisen Shimetsu Kaiyuu Zenpen - 01.mkv", "Jujutsu Kaisen", 3, &[1]);
-    ep(Mixed, "Shows/Hunter x Hunter (2011)/[Judas] Hunter x Hunter (2011) - Episodes 001-148/[Judas] Hunter x Hunter (2011) - S01E120.mkv", "Hunter x Hunter", 1, &[120]);
+    ep(
+        Mixed,
+        "Shows/What If...? (2021)/What If… (2021) Season 2 S02 (1080p DSNP WEB-DL x265 HEVC 10bit EAC3 5.1 GRP)/What If… (2021) - S02E01.mkv",
+        "What If ?",
+        2,
+        &[1],
+    );
+    ep(
+        Mixed,
+        "Shows/The Sopranos (1999) Season 1-6 S01-S06 (1080p BluRay x265 HEVC 10bit AAC 5.1 GRP)/Season 4/The Sopranos (1999) - S04E02.mkv",
+        "The Sopranos",
+        4,
+        &[2],
+    );
+    ep(
+        Mixed,
+        "Shows/IT - Welcome to Derry - Season 1/IT - Welcome to Derry - S01E03.mkv",
+        "IT - Welcome to Derry",
+        1,
+        &[3],
+    );
+    ep(
+        Mixed,
+        "Shows/Chainsaw man/Chainsaw.Man.S01.Complete.2022.1080p.WEBRip-GRP/Chainsaw.Man.S01E05.mkv",
+        "Chainsaw man",
+        1,
+        &[5],
+    );
+    ep(
+        Mixed,
+        "Shows/Jujutsu Kaisen (2020)/Jujutsu Kaisen (2020)/Season 3/[Grp] Jujutsu Kaisen Shimetsu Kaiyuu Zenpen - 01.mkv",
+        "Jujutsu Kaisen",
+        3,
+        &[1],
+    );
+    ep(
+        Mixed,
+        "Shows/Hunter x Hunter (2011)/[Grp] Hunter x Hunter (2011) - Episodes 001-148/[Grp] Hunter x Hunter (2011) - S01E120.mkv",
+        "Hunter x Hunter",
+        1,
+        &[120],
+    );
 }
 
 #[test]
 fn specials_and_nested_folders_stay_in_the_show() {
-    ep(Mixed, "Shows/K-On! (2007)/Speicals/[Anime Time] K-On! - 03.mkv", "K-On!", 0, &[3]);
-    ep(Mixed, "Shows/Re_ Zero - Starting Life in Another World (2016)/Specials/Break Time/Season 1/Re Zero Break Time - 04.mkv", "Re Zero - Starting Life in Another World", 0, &[4]);
-    ep(Mixed, "Shows/Mahou Shoujo Madoka Magica/[DB]Puella Magi Madoka Magica_-_01_(Dual Audio).mkv", "Mahou Shoujo Madoka Magica", 1, &[1]);
+    ep(Mixed, "Shows/K-On! (2007)/Speicals/[Group] K-On! - 03.mkv", "K-On!", 0, &[3]);
+    ep(
+        Mixed,
+        "Shows/Re_ Zero - Starting Life in Another World (2016)/Specials/Break Time/Season 1/Re Zero Break Time - 04.mkv",
+        "Re Zero - Starting Life in Another World",
+        0,
+        &[4],
+    );
+    ep(
+        Mixed,
+        "Shows/Mahou Shoujo Madoka Magica/[Grp]Puella Magi Madoka Magica_-_01_(Dual Audio).mkv",
+        "Mahou Shoujo Madoka Magica",
+        1,
+        &[1],
+    );
     ep(Mixed, "Shows/Adventure Time Distant Lands/Episode 2.mkv", "Adventure Time Distant Lands", 1, &[2]);
-    ep(Tv, "Saiki Kusuo no Psi-nan/Saiki Kusuo no Psi-nan Kanketsu-hen/Saiki Kanketsu-hen - 01.mkv", "Saiki Kusuo no Psi-nan Kanketsu-hen", 1, &[1]);
+    ep(
+        Tv,
+        "Saiki Kusuo no Psi-nan/Saiki Kusuo no Psi-nan Kanketsu-hen/Saiki Kanketsu-hen - 01.mkv",
+        "Saiki Kusuo no Psi-nan Kanketsu-hen",
+        1,
+        &[1],
+    );
 }
 
 #[test]

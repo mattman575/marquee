@@ -34,7 +34,14 @@ pub enum FixAction {
 impl FixDialog {
     /// Opens with a search for the item's current title/year already running
     /// (the caller sends the returned action).
-    pub fn open(shows: bool, id: i64, title: &str, year: Option<u16>, current: Option<u32>, seq: u64) -> (Self, FixAction) {
+    pub fn open(
+        shows: bool,
+        id: i64,
+        title: &str,
+        year: Option<u16>,
+        current: Option<u32>,
+        seq: u64,
+    ) -> (Self, FixAction) {
         let d = FixDialog {
             shows,
             id,
@@ -75,8 +82,10 @@ impl FixDialog {
                 None => "Not matched. ".into(),
             };
             ui.label(
-                RichText::new(format!("{current}Search TMDB for the right {kind}, or paste its themoviedb.org link / tmdb:ID."))
-                    .weak(),
+                RichText::new(format!(
+                    "{current}Search TMDB for the right {kind}, or paste its themoviedb.org link / tmdb:ID."
+                ))
+                .weak(),
             );
             ui.add_space(8.0);
 
@@ -98,7 +107,12 @@ impl FixDialog {
                 self.seq = *next_seq;
                 self.state = FixState::Searching;
                 let year = self.year.trim().parse().ok();
-                action = Some(FixAction::Search { shows: self.shows, query: self.query.trim().to_owned(), year, seq: self.seq });
+                action = Some(FixAction::Search {
+                    shows: self.shows,
+                    query: self.query.trim().to_owned(),
+                    year,
+                    seq: self.seq,
+                });
             }
             ui.add_space(8.0);
 
@@ -136,7 +150,8 @@ impl FixDialog {
                             Some(y) => format!("{} ({y})", h.title),
                             None => h.title.clone(),
                         };
-                        action = Some(FixAction::Apply { shows: self.shows, id: self.id, tmdb_id: h.tmdb_id, title: label });
+                        action =
+                            Some(FixAction::Apply { shows: self.shows, id: self.id, tmdb_id: h.tmdb_id, title: label });
                     }
                 }
             }

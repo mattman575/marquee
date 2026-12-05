@@ -113,7 +113,12 @@ fn start_native(bin: &'static str, from: &Path, ctx: egui::Context) -> Receiver<
     std::thread::spawn(move || {
         let mut cmd = std::process::Command::new(bin);
         if bin == "zenity" {
-            cmd.args(["--file-selection", "--directory", "--title=Choose a media folder", &format!("--filename={from}/")]);
+            cmd.args([
+                "--file-selection",
+                "--directory",
+                "--title=Choose a media folder",
+                &format!("--filename={from}/"),
+            ]);
         } else {
             cmd.args(["--getexistingdirectory", &from, "--title", "Choose a media folder"]);
         }
@@ -210,7 +215,9 @@ fn list(
 ) -> Option<FolderAction> {
     let mut action = None;
     ui.label(RichText::new("Library folders").size(18.0).strong());
-    ui.label(RichText::new("marquee scans these folders (and everything inside them) and watches them for changes.").weak());
+    ui.label(
+        RichText::new("marquee scans these folders (and everything inside them) and watches them for changes.").weak(),
+    );
     ui.add_space(10.0);
     if libraries.is_empty() {
         ui.label("No folders yet.");
@@ -257,7 +264,12 @@ fn list(
     action
 }
 
-fn browse(ui: &mut egui::Ui, b: &mut Browser, native: &mut Option<Receiver<Option<PathBuf>>>, busy: bool) -> Option<FolderAction> {
+fn browse(
+    ui: &mut egui::Ui,
+    b: &mut Browser,
+    native: &mut Option<Receiver<Option<PathBuf>>>,
+    busy: bool,
+) -> Option<FolderAction> {
     let mut action = None;
     let mut go: Option<PathBuf> = None;
     ui.label(RichText::new("Choose your media folder").size(18.0).strong());
@@ -273,7 +285,8 @@ fn browse(ui: &mut egui::Ui, b: &mut Browser, native: &mut Option<Receiver<Optio
         }
         if let Some(bin) = native_picker() {
             let label = if native.is_some() { "Waiting for system dialog…" } else { "System dialog…" };
-            if ui.add_enabled(native.is_none(), egui::Button::new(label)).on_hover_text(format!("Use {bin}")).clicked() {
+            if ui.add_enabled(native.is_none(), egui::Button::new(label)).on_hover_text(format!("Use {bin}")).clicked()
+            {
                 *native = Some(start_native(bin, &b.dir, ui.ctx().clone()));
             }
         }
@@ -312,7 +325,8 @@ fn browse(ui: &mut egui::Ui, b: &mut Browser, native: &mut Option<Receiver<Optio
             }
             for (name, path) in &b.subdirs {
                 let excluded = is_excluded_dir(std::ffi::OsStr::new(name));
-                let text = if excluded { RichText::new(format!("{name}/")).weak() } else { RichText::new(format!("{name}/")) };
+                let text =
+                    if excluded { RichText::new(format!("{name}/")).weak() } else { RichText::new(format!("{name}/")) };
                 let r = ui.add(egui::Button::new(text).frame(false).min_size(vec2(ui.available_width(), 22.0)));
                 if r.clicked() {
                     go = Some(path.clone());

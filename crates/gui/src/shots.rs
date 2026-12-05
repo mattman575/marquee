@@ -60,14 +60,14 @@ pub struct Shots {
     pub waiting_for_end: bool,
 }
 
-
 impl Shots {
     pub fn from_env() -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os("MARQUEE_SCREENSHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
         let play = std::env::var_os("MARQUEE_SCREENSHOTS_PLAY").is_some();
         if std::env::var_os("MARQUEE_SCREENSHOTS_SETTINGS").is_some() {
-            let names = vec!["s0-grid", "s1-library", "s2-metadata", "s3-playback", "s4-advanced", "s5-about", "s6-saved"];
+            let names =
+                vec!["s0-grid", "s1-library", "s2-metadata", "s3-playback", "s4-advanced", "s5-about", "s6-saved"];
             let steps: Vec<fn() -> Step> = vec![
                 || Step::Settings(0),
                 || Step::Settings(1),
@@ -92,7 +92,8 @@ impl Shots {
         }
         if std::env::var_os("MARQUEE_SCREENSHOTS_FOLDER").is_some() {
             let names = vec!["f0-welcome", "f1-browser", "f2-folders", "f3-library"];
-            let steps: Vec<fn() -> Step> = vec![|| Step::OpenFolders, || Step::AddFolder, || Step::CloseFolders, || Step::Quit];
+            let steps: Vec<fn() -> Step> =
+                vec![|| Step::OpenFolders, || Step::AddFolder, || Step::CloseFolders, || Step::Quit];
             return Some(Shots {
                 dir,
                 step: 0,
@@ -107,7 +108,14 @@ impl Shots {
             });
         }
         if std::env::var_os("MARQUEE_SCREENSHOTS_PLAYLISTS").is_some() {
-            let names = vec!["1-movies-grid", "2-movie-detail", "2b-movie-facts", "2c-movie-tags", "p1-playlists", "p2-playlist"];
+            let names = vec![
+                "1-movies-grid",
+                "2-movie-detail",
+                "2b-movie-facts",
+                "2c-movie-tags",
+                "p1-playlists",
+                "p2-playlist",
+            ];
             let steps: Vec<fn() -> Step> = vec![
                 || Step::OpenFirstMovie,
                 || Step::Scroll(420.0),
@@ -149,7 +157,12 @@ impl Shots {
         steps.extend([(|| Step::ShowsGrid) as fn() -> Step, || Step::OpenFirstShow]);
         if std::env::var_os("MARQUEE_SCREENSHOTS_M5").is_some() {
             names.extend(["5-search", "6-fix-dialog", "7-after-fix", "8-after-watch"]);
-            steps.extend([(|| Step::Search("dark")) as fn() -> Step, || Step::OpenFix, || Step::ApplyFix(62), || Step::AfterWatch]);
+            steps.extend([
+                (|| Step::Search("dark")) as fn() -> Step,
+                || Step::OpenFix,
+                || Step::ApplyFix(62),
+                || Step::AfterWatch,
+            ]);
         }
         steps.push(|| Step::Quit);
         Some(Shots {

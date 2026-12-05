@@ -110,7 +110,8 @@ impl Omdb {
 }
 
 fn parse(r: Response) -> MovieRatings {
-    let na = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "N/A").map(str::to_owned);
+    let na =
+        |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "N/A").map(str::to_owned);
     MovieRatings {
         rt_score: r
             .ratings
@@ -134,7 +135,10 @@ mod tests {
             {"Source":"Rotten Tomatoes","Value":"84%"},{"Source":"Metacritic","Value":"76/100"}],
             "Metascore":"76","imdbRating":"8.3","Response":"True"}"#;
         let r = parse(serde_json::from_str(json).unwrap());
-        assert_eq!(r, MovieRatings { rt_score: Some(84), imdb_rating: Some(8.3), metascore: Some(76), rated: Some("R".into()) });
+        assert_eq!(
+            r,
+            MovieRatings { rt_score: Some(84), imdb_rating: Some(8.3), metascore: Some(76), rated: Some("R".into()) }
+        );
         let json = r#"{"Rated":"N/A","Metascore":"N/A","imdbRating":"N/A","Ratings":[],"Response":"True"}"#;
         assert_eq!(parse(serde_json::from_str(json).unwrap()), MovieRatings::default());
     }

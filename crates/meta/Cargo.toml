@@ -3,6 +3,9 @@ name = "marquee-meta"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "marquee metadata: TMDB/OMDb clients, matching and the image cache"
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }

@@ -25,19 +25,15 @@ pub fn write_variants(src: &[u8], dir: &Path, stem: &str, widths: &[u32]) -> io:
         if out.is_file() {
             continue;
         }
-        let rgb = if img.width() > w {
-            img.resize(w, u32::MAX, FilterType::CatmullRom).into_rgb8()
-        } else {
-            img.to_rgb8()
-        };
+        let rgb =
+            if img.width() > w { img.resize(w, u32::MAX, FilterType::CatmullRom).into_rgb8() } else { img.to_rgb8() };
         let mut buf = Vec::with_capacity(64 * 1024);
         let mut enc = WebPEncoder::new(&mut buf);
         let mut params = EncoderParams::default(); // #[non_exhaustive]
         params.use_lossy = true;
         params.lossy_quality = QUALITY;
         enc.set_params(params);
-        enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8)
-            .map_err(io::Error::other)?;
+        enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8).map_err(io::Error::other)?;
 
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;

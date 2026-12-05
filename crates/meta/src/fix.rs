@@ -45,10 +45,22 @@ pub async fn search(ctx: &Ctx, shows: bool, query: &str, year: Option<u16>) -> R
     if let Some(id) = tmdb_ref(query) {
         let hit = if shows {
             let m = show_meta(t.tv(id).await.map_err(meta_err)?);
-            Hit { tmdb_id: m.tmdb_id, title: m.title, original_title: m.original_title, year: m.year, overview: m.overview }
+            Hit {
+                tmdb_id: m.tmdb_id,
+                title: m.title,
+                original_title: m.original_title,
+                year: m.year,
+                overview: m.overview,
+            }
         } else {
             let m = movie_meta(t.movie(id).await.map_err(meta_err)?, &ctx.region);
-            Hit { tmdb_id: m.tmdb_id, title: m.title, original_title: m.original_title, year: m.year, overview: m.overview }
+            Hit {
+                tmdb_id: m.tmdb_id,
+                title: m.title,
+                original_title: m.original_title,
+                year: m.year,
+                overview: m.overview,
+            }
         };
         return Ok(vec![hit]);
     }
@@ -88,7 +100,9 @@ pub async fn fix_movie(conn: &mut Connection, ctx: &Arc<Ctx>, id: i64, tmdb_id: 
     let mut job = matching::movie_job(conn, id)?.ok_or_else(|| Error::Metadata(format!("no movie with id {id}")))?;
     job.tmdb_id = Some(tmdb_id);
     job.imdb_id = None;
-    let Done::Movie(_, art, result) = movie_task(Arc::clone(ctx), job).await else { unreachable!("a fresh job always fetches details") };
+    let Done::Movie(_, art, result) = movie_task(Arc::clone(ctx), job).await else {
+        unreachable!("a fresh job always fetches details")
+    };
     let meta = result.map_err(meta_err)?;
     let tx = conn.transaction()?;
     let kept = matching::rematch_movie(&tx, id, &meta, &art)?;

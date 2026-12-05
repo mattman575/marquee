@@ -11,37 +11,32 @@ fn re(s: &str) -> Regex {
 }
 
 // Strong patterns: they say "this is an episode" on their own.
-static SXXEYY: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])(s(\d{1,4})[ ._-]?e(\d{1,4}))"));
+static SXXEYY: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])(s(\d{1,4})[ ._-]?e(\d{1,4}))"));
 static SXXEYY_CONT: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)^(?:-?s\d{1,4}e|[ ._]?-?[ ._]?e|-)(\d{1,4})(?:[^0-9]|$)"));
-static NXNN: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])((\d{1,2})x(\d{2,3}))(?:[^0-9a-z]|$)"));
-static NXNN_CONT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^(?:-?\d{1,2}x|-|x)(\d{2,3})(?:[^0-9]|$)"));
+static NXNN: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])((\d{1,2})x(\d{2,3}))(?:[^0-9a-z]|$)"));
+static NXNN_CONT: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:-?\d{1,2}x|-|x)(\d{2,3})(?:[^0-9]|$)"));
 static WORDS: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)(?:^|[^a-z0-9])(season[ ._-]?(\d{1,3})[ ._-]*(?:episode|ep)[ ._-]?(\d{1,4}))(?:[^0-9]|$)")
 });
 
 // Weak patterns: need a season folder, a TV library, or a fansub [Group] tag.
 static LEADING_GROUPS: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\s*\[[^\]]*\])+\s*"));
-static ANIME: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^(.*?)[ ._]+-[ ._]+(\d{1,4})(?:v\d)?(?:[ ._\[(]|$)"));
-static PREFIX_SEASON: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)[ ._-]+(?:s|season[ ._]?)(\d{1,2})$"));
-static EP_ONLY: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:^|[^a-z0-9])((?:episode|ep)[ ._-]?(\d{1,4})|e(\d{2,4}))(?:[^0-9]|$)")
-});
+static ANIME: LazyLock<Regex> = LazyLock::new(|| re(r"^(.*?)[ ._]+-[ ._]+(\d{1,4})(?:v\d)?(?:[ ._\[(]|$)"));
+static PREFIX_SEASON: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)[ ._-]+(?:s|season[ ._]?)(\d{1,2})$"));
+static EP_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:^|[^a-z0-9])((?:episode|ep)[ ._-]?(\d{1,4})|e(\d{2,4}))(?:[^0-9]|$)"));
 static LEADING_NUM: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{1,3})(?:[ ._-]|$)"));
 
-static SEASON_DIR: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^(?:season|series|staffel|saison|temporada|s)[ ._-]*(\d{1,3})(?:[^0-9].*)?$")
-});
+static SEASON_DIR: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^(?:season|series|staffel|saison|temporada|s)[ ._-]*(\d{1,3})(?:[^0-9].*)?$"));
 static SPECIALS_DIR: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:specials?|speicals?)$"));
 static VERSION_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^v\d+\b"));
 // "Show Season 2 (1080p)", "Show (2001) Season 1 S01 (...)" — but not "Season 1-6".
 static SEASON_WORD: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:^|[^a-z0-9])(?:season|series|staffel|saison|temporada)[ ._-]*(\d{1,3})([ ._]*[-–+&][ ._]*(?:s|season)?[ ._]*\d)?(?:[^0-9]|$)")
+    re(
+        r"(?i)(?:^|[^a-z0-9])(?:season|series|staffel|saison|temporada)[ ._-]*(\d{1,3})([ ._]*[-–+&][ ._]*(?:s|season)?[ ._]*\d)?(?:[^0-9]|$)",
+    )
 });
 // "Legion (2017) S02", "Show.S01.COMPLETE.1080p" — but not "S01-S06" or "S01E02".
 static SEASON_TOKEN: LazyLock<Regex> =

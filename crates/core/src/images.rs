@@ -10,40 +10,46 @@ use std::path::{Path, PathBuf};
 use crate::Result;
 use crate::config::project_dirs;
 
+/// Cached poster widths (pixels).
 pub const POSTER_WIDTHS: &[u32] = &[200, 400, 780];
+/// Cached backdrop widths.
 pub const FANART_WIDTHS: &[u32] = &[640, 1280];
+/// Cached season poster widths.
 pub const SEASON_POSTER_WIDTHS: &[u32] = &[200, 400];
+/// Cached episode still widths.
 pub const STILL_WIDTHS: &[u32] = &[300];
 
+/// `~/.cache/marquee/images`.
 pub fn images_dir() -> Result<PathBuf> {
     Ok(project_dirs()?.cache_dir().join("images"))
 }
 
+/// File of one cached size: `{dir}/{stem}_{width}.webp`.
 pub fn image_path(dir: &Path, stem: &str, width: u32) -> PathBuf {
     dir.join(format!("{stem}_{width}.webp"))
 }
 
 /// Smallest cached width >= `want` (or the largest available).
 pub fn best_width(widths: &[u32], want: u32) -> u32 {
-    widths
-        .iter()
-        .copied()
-        .find(|&w| w >= want)
-        .unwrap_or_else(|| *widths.last().expect("non-empty widths"))
+    widths.iter().copied().find(|&w| w >= want).unwrap_or_else(|| *widths.last().expect("non-empty widths"))
 }
 
+/// Cache stem for a movie's TMDB art (`role` = "poster" / "fanart").
 pub fn movie_stem(tmdb_id: u32, role: &str) -> String {
     format!("movie/{tmdb_id}_{role}")
 }
 
+/// Cache stem for a show's TMDB art.
 pub fn show_stem(tmdb_id: u32, role: &str) -> String {
     format!("tv/{tmdb_id}_{role}")
 }
 
+/// Cache stem for a season poster.
 pub fn season_stem(tmdb_id: u32, season: u32) -> String {
     format!("tv/{tmdb_id}_s{season}_poster")
 }
 
+/// Cache stem for an episode still.
 pub fn still_stem(tmdb_id: u32, season: u32, episode: u32) -> String {
     format!("tv/{tmdb_id}_s{season}e{episode}_still")
 }

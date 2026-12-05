@@ -10,18 +10,18 @@ use marquee_core::db::matching::{
     self, ArtCache, EpisodeMeta, MovieJob, MovieMeta, MovieRatings, SeasonMeta, ShowJob, ShowMeta,
 };
 use marquee_core::images::{
-    FANART_WIDTHS, POSTER_WIDTHS, SEASON_POSTER_WIDTHS, STILL_WIDTHS, local_stem, movie_stem,
-    season_stem, show_stem, still_stem,
+    FANART_WIDTHS, POSTER_WIDTHS, SEASON_POSTER_WIDTHS, STILL_WIDTHS, local_stem, movie_stem, season_stem, show_stem,
+    still_stem,
 };
-use marquee_core::{Error, Result};
 use marquee_core::rusqlite::Connection;
+use marquee_core::{Error, Result};
 use tokio::task::JoinSet;
 
 use crate::art;
 use crate::omdb::Omdb;
-use marquee_core::model::CastMember;
 use crate::score::{Candidate, pick};
 use crate::tmdb::{MovieDetails, SeasonDetails, Tmdb, TmdbError, TvDetails, non_empty, year_of};
+use marquee_core::model::CastMember;
 
 /// Write results in batches of up to this many items per transaction.
 const BATCH: usize = 50;
@@ -38,11 +38,11 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn from_config(cfg: &Config) -> Result<Arc<Self>> {
-        let key = cfg.tmdb_api_key.as_deref().ok_or_else(|| {
-            Error::Config("no TMDB API key: set tmdb_api_key in the config or TMDB_API_KEY".into())
-        })?;
-        let tmdb = Tmdb::new(key, &cfg.language, cfg.tmdb_concurrency)
-            .map_err(|e| Error::Config(e.to_string()))?;
+        let key = cfg
+            .tmdb_api_key
+            .as_deref()
+            .ok_or_else(|| Error::Config("no TMDB API key: set tmdb_api_key in the config or TMDB_API_KEY".into()))?;
+        let tmdb = Tmdb::new(key, &cfg.language, cfg.tmdb_concurrency).map_err(|e| Error::Config(e.to_string()))?;
         let omdb = match cfg.omdb_api_key.as_deref() {
             Some(k) => Some(Omdb::new(k).map_err(|e| Error::Config(e.to_string()))?),
             None => None,
@@ -59,9 +59,15 @@ impl Ctx {
 
 #[derive(Debug, Clone)]
 pub enum Outcome {
-    Matched { tmdb_id: u32, title: String, year: Option<u16> },
+    Matched {
+        tmdb_id: u32,
+        title: String,
+        year: Option<u16>,
+    },
     /// Season/episode refresh of an already-matched show.
-    Updated { episodes: usize },
+    Updated {
+        episodes: usize,
+    },
     NotFound,
     Error(String),
 }
@@ -184,10 +190,7 @@ async fn run(
 }
 
 fn is_unauthorized(d: &Done) -> bool {
-    matches!(
-        d,
-        Done::Movie(_, _, Err(TmdbError::Unauthorized)) | Done::Show(_, _, Err(TmdbError::Unauthorized))
-    )
+    matches!(d, Done::Movie(_, _, Err(TmdbError::Unauthorized)) | Done::Show(_, _, Err(TmdbError::Unauthorized)))
 }
 
 /// NotFound is a definitive "no match" (don't retry automatically); anything else
@@ -337,7 +340,12 @@ async fn item_art(
 
 fn movie_candidates(hits: Vec<crate::tmdb::MovieHit>) -> Vec<Candidate> {
     hits.into_iter()
-        .map(|h| Candidate { id: h.id, year: year_of(h.release_date.as_deref()), title: h.title, original_title: h.original_title })
+        .map(|h| Candidate {
+            id: h.id,
+            year: year_of(h.release_date.as_deref()),
+            title: h.title,
+            original_title: h.original_title,
+        })
         .collect()
 }
 
@@ -392,7 +400,11 @@ fn certification(d: &MovieDetails, region: &str) -> Option<String> {
     let for_country = |c: &str| {
         let rel = &results.iter().find(|r| r.iso_3166_1 == c)?.release_dates;
         let rated = |r: &&crate::tmdb::Release| !r.certification.trim().is_empty();
-        rel.iter().filter(rated).find(|r| r.kind == 3).or_else(|| rel.iter().find(rated)).map(|r| r.certification.trim().to_owned())
+        rel.iter()
+            .filter(rated)
+            .find(|r| r.kind == 3)
+            .or_else(|| rel.iter().find(rated))
+            .map(|r| r.certification.trim().to_owned())
     };
     for_country(region).or_else(|| for_country("US"))
 }
@@ -428,7 +440,10 @@ pub(crate) fn movie_meta(d: MovieDetails, region: &str) -> MovieMeta {
         certification: certification(&d, region),
         directors: crew(&|c| c.job == "Director", 4),
         writers: crew(
-            &|c| c.department == "Writing" && matches!(c.job.as_str(), "Screenplay" | "Writer" | "Story" | "Novel" | "Author" | "Book"),
+            &|c| {
+                c.department == "Writing"
+                    && matches!(c.job.as_str(), "Screenplay" | "Writer" | "Story" | "Novel" | "Author" | "Book")
+            },
             6,
         ),
         studios: names(d.production_companies.iter().map(|c| c.name.as_str()), 4),
@@ -484,7 +499,9 @@ pub(crate) async fn movie_task(ctx: Arc<Ctx>, job: MovieJob) -> Done {
         ),
         Err(_) => (None, (None, None)),
     };
-    let art = item_art(&ctx, "movie", job.id, (job.local_poster.as_deref(), job.local_fanart.as_deref()), remote, paths).await;
+    let art =
+        item_art(&ctx, "movie", job.id, (job.local_poster.as_deref(), job.local_fanart.as_deref()), remote, paths)
+            .await;
     Done::Movie(job, art, result)
 }
 
@@ -501,7 +518,12 @@ async fn resolve_show(tmdb: &Tmdb, job: &ShowJob) -> std::result::Result<u32, Tm
     }
     let to_cands = |hits: Vec<crate::tmdb::TvHit>| -> Vec<Candidate> {
         hits.into_iter()
-            .map(|h| Candidate { id: h.id, year: year_of(h.first_air_date.as_deref()), title: h.name, original_title: h.original_name })
+            .map(|h| Candidate {
+                id: h.id,
+                year: year_of(h.first_air_date.as_deref()),
+                title: h.name,
+                original_title: h.original_name,
+            })
             .collect()
     };
     let hits = to_cands(tmdb.search_tv(&job.title, job.year).await?);
@@ -588,7 +610,8 @@ pub(crate) async fn show_task(ctx: Arc<Ctx>, job: ShowJob) -> Done {
                 Ok(d) => {
                     let mut s = season_meta(d, owned);
                     if let Some(p) = s.tmdb_poster.as_deref() {
-                        s.poster_cache = cache_remote(&ctx, "w500", p, season_stem(tmdb_id, *n), SEASON_POSTER_WIDTHS).await;
+                        s.poster_cache =
+                            cache_remote(&ctx, "w500", p, season_stem(tmdb_id, *n), SEASON_POSTER_WIDTHS).await;
                     }
                     seasons.push(s);
                 }

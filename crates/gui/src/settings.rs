@@ -20,7 +20,8 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [Section::Library, Section::Metadata, Section::Playback, Section::Advanced, Section::About];
+    pub const ALL: [Section; 5] =
+        [Section::Library, Section::Metadata, Section::Playback, Section::Advanced, Section::About];
 
     fn label(self) -> &'static str {
         match self {
@@ -213,7 +214,12 @@ impl SettingsDialog {
         self.key_test = Some(result);
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, libraries: &[Library], counts: (usize, usize)) -> Option<SettingsAction> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        libraries: &[Library],
+        counts: (usize, usize),
+    ) -> Option<SettingsAction> {
         let mut action = None;
         let modal = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
             let width = 760.0_f32.min(ctx.content_rect().width() - 60.0);
@@ -222,7 +228,11 @@ impl SettingsDialog {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Settings").size(20.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("×").size(20.0)).frame(false)).on_hover_text("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new(RichText::new("×").size(20.0)).frame(false))
+                        .on_hover_text("Close")
+                        .clicked()
+                    {
                         action = Some(SettingsAction::Close);
                     }
                 });
@@ -244,9 +254,11 @@ impl SettingsDialog {
                 let (rect, _) = ui.allocate_exact_size(vec2(9.0, height), egui::Sense::hover());
                 ui.painter().vline(rect.center().x, rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
                 ui.vertical(|ui| {
-                    ScrollArea::vertical().id_salt(self.section as u8).max_height(height).auto_shrink([false, false]).show(
-                        ui,
-                        |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(self.section as u8)
+                        .max_height(height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                             let a = match self.section {
                                 Section::Library => self.library(ui, libraries),
                                 Section::Metadata => self.metadata(ui),
@@ -257,8 +269,7 @@ impl SettingsDialog {
                             if a.is_some() {
                                 action = a;
                             }
-                        },
-                    );
+                        });
                 });
             });
             ui.separator();
@@ -416,14 +427,25 @@ impl SettingsDialog {
 
         heading(ui, "Update metadata");
         ui.horizontal(|ui| {
-            if ui.button("Retry failed matches").on_hover_text("Search TMDB again for items that couldn't be matched").clicked() {
+            if ui
+                .button("Retry failed matches")
+                .on_hover_text("Search TMDB again for items that couldn't be matched")
+                .clicked()
+            {
                 action = Some(SettingsAction::RetryFailed);
             }
-            if ui.button("Refresh show info").on_hover_text("Re-fetch every matched show: new seasons, episodes and artwork").clicked() {
+            if ui
+                .button("Refresh show info")
+                .on_hover_text("Re-fetch every matched show: new seasons, episodes and artwork")
+                .clicked()
+            {
                 action = Some(SettingsAction::RefreshShows);
             }
         });
-        note(ui, "To correct a wrong match, open the movie or show and use \"Fix match…\". Progress shows in the top bar.");
+        note(
+            ui,
+            "To correct a wrong match, open the movie or show and use \"Fix match…\". Progress shows in the top bar.",
+        );
         action
     }
 
@@ -451,7 +473,8 @@ impl SettingsDialog {
 
     fn advanced(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
         heading(ui, "Database location");
-        let default = config::project_dirs().map(|d| d.data_dir().join("library.db").display().to_string()).unwrap_or_default();
+        let default =
+            config::project_dirs().map(|d| d.data_dir().join("library.db").display().to_string()).unwrap_or_default();
         ui.add(egui::TextEdit::singleline(&mut self.db_text).hint_text(&default).desired_width(f32::INFINITY));
         note(ui, "Leave empty for the default. Takes effect after restarting marquee (a new location starts empty).");
         if self.info.db_override {
@@ -477,7 +500,10 @@ impl SettingsDialog {
     fn about(&mut self, ui: &mut egui::Ui, (movies, shows): (usize, usize)) -> Option<SettingsAction> {
         heading(ui, &format!("marquee {}", env!("CARGO_PKG_VERSION")));
         ui.label(format!("{movies} movies · {shows} shows"));
-        note(ui, "Metadata and images provided by TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.");
+        note(
+            ui,
+            "Metadata and images provided by TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+        );
 
         heading(ui, "Files");
         let rows: Vec<(&str, PathBuf, bool)> = [

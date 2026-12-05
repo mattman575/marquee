@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Mesh, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2,
-    vec2,
+    self, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Mesh, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+    pos2, vec2,
 };
 use marquee_core::player::format_time;
 
@@ -148,7 +148,9 @@ fn centered_text(ui: &egui::Ui, rect: Rect, text: &str) {
 fn gradient(ui: &egui::Ui, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
     let i = mesh.vertices.len() as u32;
-    for (p, c) in [(rect.left_top(), top), (rect.right_top(), top), (rect.right_bottom(), bottom), (rect.left_bottom(), bottom)] {
+    for (p, c) in
+        [(rect.left_top(), top), (rect.right_top(), top), (rect.right_bottom(), bottom), (rect.left_bottom(), bottom)]
+    {
         mesh.colored_vertex(p, c);
     }
     mesh.add_triangle(i, i + 1, i + 2);
@@ -169,7 +171,11 @@ fn icon_button(ui: &mut egui::Ui, size: f32, tooltip: &str, paint: impl FnOnce(&
 }
 
 fn play_icon(p: &egui::Painter, r: Rect, c: Color32) {
-    let pts = vec![r.left_top() + vec2(r.width() * 0.12, 0.0), pos2(r.right(), r.center().y), r.left_bottom() + vec2(r.width() * 0.12, 0.0)];
+    let pts = vec![
+        r.left_top() + vec2(r.width() * 0.12, 0.0),
+        pos2(r.right(), r.center().y),
+        r.left_bottom() + vec2(r.width() * 0.12, 0.0),
+    ];
     p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
 }
 
@@ -185,8 +191,10 @@ fn skip_icon(p: &egui::Painter, r: Rect, c: Color32, forward: bool, secs: &str) 
     let radius = r.width() * 0.62;
     let n = 18;
     let (a0, a1) = if forward { (-2.4_f32, 1.3_f32) } else { (std::f32::consts::PI + 2.4, std::f32::consts::PI - 1.3) };
-    let pts: Vec<Pos2> =
-        (0..=n).map(|k| a0 + (a1 - a0) * k as f32 / n as f32).map(|a| center + radius * vec2(a.cos(), a.sin())).collect();
+    let pts: Vec<Pos2> = (0..=n)
+        .map(|k| a0 + (a1 - a0) * k as f32 / n as f32)
+        .map(|a| center + radius * vec2(a.cos(), a.sin()))
+        .collect();
     p.add(egui::Shape::line(pts.clone(), Stroke::new(1.6, c)));
     let tip = pts[0];
     let dir = if forward { 1.0 } else { -1.0 };
@@ -223,7 +231,12 @@ fn speaker_icon(p: &egui::Painter, r: Rect, c: Color32, muted: bool) {
 fn fullscreen_icon(p: &egui::Painter, r: Rect, c: Color32, exit: bool) {
     let s = Stroke::new(1.8, c);
     let l = r.width() * 0.36;
-    for (corner, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+    for (corner, dx, dy) in [
+        (r.left_top(), 1.0, 1.0),
+        (r.right_top(), -1.0, 1.0),
+        (r.left_bottom(), 1.0, -1.0),
+        (r.right_bottom(), -1.0, -1.0),
+    ] {
         // Exit: brackets point inwards (drawn from a point inset from the corner).
         let o = if exit { corner + vec2(dx * l, dy * l) } else { corner };
         let (sx, sy) = if exit { (-dx, -dy) } else { (dx, dy) };
@@ -290,7 +303,8 @@ fn controls(ui: &mut egui::Ui, player: &Embedded, s: &mut PlayerUi, st: &PlaySta
     }
 
     // ---- buttons
-    let row = Rect::from_min_max(pos2(rect.left() + PAD, bar.bottom() + 8.0), pos2(rect.right() - PAD, rect.bottom() - 12.0));
+    let row =
+        Rect::from_min_max(pos2(rect.left() + PAD, bar.bottom() + 8.0), pos2(rect.right() - PAD, rect.bottom() - 12.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -316,7 +330,9 @@ fn controls(ui: &mut egui::Ui, player: &Embedded, s: &mut PlayerUi, st: &PlaySta
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let fs = fullscreen(ui.ctx());
-                if icon_button(ui, 34.0, if fs { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, |p, r, c| fullscreen_icon(p, r, c, fs)) {
+                if icon_button(ui, 34.0, if fs { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, |p, r, c| {
+                    fullscreen_icon(p, r, c, fs)
+                }) {
                     toggle_fullscreen(ui.ctx());
                 }
                 let mut vol = st.volume as f32;
@@ -324,7 +340,9 @@ fn controls(ui: &mut egui::Ui, player: &Embedded, s: &mut PlayerUi, st: &PlaySta
                 if slider.changed() {
                     player.set("volume", &format!("{vol:.0}"));
                 }
-                if icon_button(ui, 30.0, if st.muted { "Unmute (M)" } else { "Mute (M)" }, |p, r, c| speaker_icon(p, r, c, st.muted)) {
+                if icon_button(ui, 30.0, if st.muted { "Unmute (M)" } else { "Mute (M)" }, |p, r, c| {
+                    speaker_icon(p, r, c, st.muted)
+                }) {
                     player.command(&["cycle", "mute"]);
                 }
                 ui.add_space(8.0);
@@ -338,7 +356,15 @@ fn controls(ui: &mut egui::Ui, player: &Embedded, s: &mut PlayerUi, st: &PlaySta
     back
 }
 
-fn track_menu(ui: &mut egui::Ui, player: &Embedded, name: &str, prop: &str, tracks: &[crate::player::Track], selected: &str, can_disable: bool) {
+fn track_menu(
+    ui: &mut egui::Ui,
+    player: &Embedded,
+    name: &str,
+    prop: &str,
+    tracks: &[crate::player::Track],
+    selected: &str,
+    can_disable: bool,
+) {
     if tracks.is_empty() {
         return;
     }

@@ -29,7 +29,11 @@ fn strip_article(s: &str) -> &str {
 pub fn title_similarity(a: &str, b: &str) -> f64 {
     let exact = exact_similarity(a, b);
     if exact < 1.0
-        && let Some(main) = b.split(": ").next().filter(|m| m.len() < b.len()).or_else(|| b.split(" - ").next().filter(|m| m.len() < b.len()))
+        && let Some(main) = b
+            .split(": ")
+            .next()
+            .filter(|m| m.len() < b.len())
+            .or_else(|| b.split(" - ").next().filter(|m| m.len() < b.len()))
         && exact_similarity(a, main) == 1.0
     {
         return 0.95;
@@ -55,8 +59,8 @@ fn exact_similarity(a: &str, b: &str) -> f64 {
 }
 
 pub fn score(query: &str, year: Option<u16>, c: &Candidate) -> f64 {
-    let title = title_similarity(query, &c.title)
-        .max(c.original_title.as_deref().map_or(0.0, |o| title_similarity(query, o)));
+    let title =
+        title_similarity(query, &c.title).max(c.original_title.as_deref().map_or(0.0, |o| title_similarity(query, o)));
     let year_score = match (year, c.year) {
         (Some(q), Some(y)) if q == y => 0.3,
         (Some(q), Some(y)) if q.abs_diff(y) == 1 => 0.15, // festival vs. release year
@@ -98,14 +102,26 @@ mod tests {
 
     #[test]
     fn punctuation_and_articles() {
-        assert_eq!(pick("Spider Man Into the Spider Verse", Some(2018), &[c(9, "Spider-Man: Into the Spider-Verse", Some(2018))]), Some(9));
+        assert_eq!(
+            pick(
+                "Spider Man Into the Spider Verse",
+                Some(2018),
+                &[c(9, "Spider-Man: Into the Spider-Verse", Some(2018))]
+            ),
+            Some(9)
+        );
         assert_eq!(pick("Matrix", Some(1999), &[c(603, "The Matrix", Some(1999))]), Some(603));
         assert_eq!(pick("Fast and Furious", Some(2009), &[c(5, "Fast & Furious", Some(2009))]), Some(5));
     }
 
     #[test]
     fn original_title_counts() {
-        let cand = Candidate { id: 7, title: "Spirited Away".into(), original_title: Some("Sen to Chihiro no Kamikakushi".into()), year: Some(2001) };
+        let cand = Candidate {
+            id: 7,
+            title: "Spirited Away".into(),
+            original_title: Some("Sen to Chihiro no Kamikakushi".into()),
+            year: Some(2001),
+        };
         assert_eq!(pick("Sen to Chihiro no Kamikakushi", Some(2001), &[cand]), Some(7));
     }
 
@@ -118,8 +134,22 @@ mod tests {
     #[test]
     fn partial_titles_need_the_year() {
         // Filename dropped the subtitle: containment + exact year passes.
-        assert_eq!(pick("Mission Impossible Fallout", Some(2018), &[c(1, "Mission: Impossible - Fallout", Some(2018))]), Some(1));
-        assert_eq!(pick("Borat", Some(2006), &[c(2, "Borat: Cultural Learnings of America for Make Benefit Glorious Nation of Kazakhstan", Some(2006))]), Some(2));
+        assert_eq!(
+            pick("Mission Impossible Fallout", Some(2018), &[c(1, "Mission: Impossible - Fallout", Some(2018))]),
+            Some(1)
+        );
+        assert_eq!(
+            pick(
+                "Borat",
+                Some(2006),
+                &[c(
+                    2,
+                    "Borat: Cultural Learnings of America for Make Benefit Glorious Nation of Kazakhstan",
+                    Some(2006)
+                )]
+            ),
+            Some(2)
+        );
         // Main title before the subtitle is enough even without a year...
         assert_eq!(pick("Borat", None, &[c(2, "Borat: Cultural Learnings of America", Some(2006))]), Some(2));
         assert_eq!(pick("Frieren", None, &[c(3, "Frieren: Beyond Journey's End", Some(2023))]), Some(3));

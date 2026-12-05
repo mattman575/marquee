@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 /// Stream facts from ffprobe, stored per file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaInfo {
+    /// Video width in pixels.
     pub width: Option<u32>,
+    /// Video height in pixels.
     pub height: Option<u32>,
     /// ffprobe codec name: "hevc", "h264", "av1"…
     pub video_codec: Option<String>,
@@ -17,20 +19,27 @@ pub struct MediaInfo {
     pub hdr: Option<String>,
     /// ffprobe codec name, or its profile when that says more ("DTS-HD MA").
     pub audio_codec: Option<String>,
+    /// Audio channel count of the default track.
     pub audio_channels: Option<u32>,
 }
 
 /// What the movie page shows, e.g. `4K · Dolby Vision · HEVC · Blu-ray Remux · TrueHD Atmos 7.1`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Quality {
+    /// "4K", "1080p", "720p" or "SD (w×h)".
     pub resolution: Option<String>,
+    /// "Dolby Vision", "HDR10", "HDR10+", "HLG"; None = SDR.
     pub hdr: Option<String>,
+    /// Video codec ("HEVC").
     pub video: Option<String>,
+    /// Release source ("Blu-ray Remux", "WEB-DL").
     pub source: Option<String>,
+    /// Audio codec, Atmos and channels ("TrueHD Atmos 7.1").
     pub audio: Option<String>,
 }
 
 impl Quality {
+    /// All parts " · "-joined, e.g. "4K · HDR10 · HEVC · Blu-ray · DTS-HD MA 5.1".
     pub fn summary(&self) -> String {
         [&self.resolution, &self.hdr, &self.video, &self.source, &self.audio]
             .into_iter()
@@ -40,6 +49,7 @@ impl Quality {
             .join(" · ")
     }
 
+    /// Nothing known at all.
     pub fn is_empty(&self) -> bool {
         self.summary().is_empty()
     }
@@ -128,7 +138,8 @@ fn channels(n: u32) -> String {
 pub fn from_name(path: &str) -> Quality {
     let file = Path::new(path).file_name().and_then(|f| f.to_str()).unwrap_or(path);
     let lower = file.to_lowercase();
-    let tokens: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '+').filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<&str> =
+        lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '+').filter(|t| !t.is_empty()).collect();
     let has = |t: &str| tokens.contains(&t);
     let joined = format!(" {} ", tokens.join(" "));
     let seq = |s: &str| joined.contains(&format!(" {s} "));
@@ -209,7 +220,9 @@ pub fn from_name(path: &str) -> Quality {
     } else {
         None
     };
-    let ch = ["7 1", "5 1", "2 0"].iter().find(|c| joined.contains(&format!("{c} ")) || joined.contains(&format!("{} ", c.replace(' ', ""))));
+    let ch = ["7 1", "5 1", "2 0"]
+        .iter()
+        .find(|c| joined.contains(&format!("{c} ")) || joined.contains(&format!("{} ", c.replace(' ', ""))));
     let audio = codec.map(|c| {
         let mut a = c.to_owned();
         if has("atmos") {
@@ -349,7 +362,14 @@ mod tests {
         assert_eq!(q.summary(), "4K · Dolby Vision · HEVC · TrueHD Atmos 7.1");
 
         // Probe wins on resolution; the name still supplies the source.
-        let m = MediaInfo { width: Some(1920), height: Some(800), video_codec: Some("h264".into()), audio_codec: Some("ac3".into()), audio_channels: Some(6), ..Default::default() };
+        let m = MediaInfo {
+            width: Some(1920),
+            height: Some(800),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("ac3".into()),
+            audio_channels: Some(6),
+            ..Default::default()
+        };
         assert_eq!(describe("Film.720p.BluRay.mkv", Some(&m)).summary(), "1080p · H.264 · Blu-ray · Dolby Digital 5.1");
     }
 }

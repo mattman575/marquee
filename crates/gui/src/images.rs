@@ -62,7 +62,12 @@ impl ImageLoader {
     }
 }
 
-fn worker(shared: Arc<(Mutex<Queue>, Condvar)>, tx: Sender<(Key, Option<ColorImage>)>, ctx: egui::Context, dir: PathBuf) {
+fn worker(
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+    tx: Sender<(Key, Option<ColorImage>)>,
+    ctx: egui::Context,
+    dir: PathBuf,
+) {
     let (lock, cvar) = &*shared;
     loop {
         let key = {

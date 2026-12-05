@@ -7,19 +7,26 @@ use serde::Deserialize;
 
 use crate::{Error, Result};
 
+/// The commented example config (also the starter file written on first run).
 pub const EXAMPLE: &str = include_str!("../../../config.example.toml");
 
+/// What a library folder holds; decides how files are parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LibraryKind {
+    /// Only movies.
     Movies,
+    /// Only TV shows.
     Tv,
+    /// Both (decided per file).
     Mixed,
 }
 
 impl LibraryKind {
+    /// Every value, in the order the UI offers them.
     pub const ALL: [LibraryKind; 3] = [LibraryKind::Mixed, LibraryKind::Movies, LibraryKind::Tv];
 
+    /// Human-readable name for the UI.
     pub fn label(self) -> &'static str {
         match self {
             LibraryKind::Movies => "Movies",
@@ -41,6 +48,7 @@ impl LibraryKind {
         }
     }
 
+    /// The value as written in `config.toml`.
     pub fn as_str(self) -> &'static str {
         match self {
             LibraryKind::Movies => "movies",
@@ -50,10 +58,13 @@ impl LibraryKind {
     }
 }
 
+/// One `[[library]]` folder.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Library {
+    /// Folder path (`~` expanded).
     pub path: PathBuf,
+    /// What the folder holds.
     pub kind: LibraryKind,
 }
 
@@ -70,18 +81,24 @@ fn default_true() -> bool {
     true
 }
 
+/// How the GUI plays files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayerMode {
+    /// Embedded libmpv if it loads, else a separate mpv window.
     #[default]
     Auto,
+    /// Embedded libmpv only.
     Embedded,
+    /// Always a separate mpv window.
     External,
 }
 
+/// The parsed `config.toml`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// TMDB v3 API key or v4 read token (`TMDB_API_KEY` overrides it).
     #[serde(default)]
     pub tmdb_api_key: Option<String>,
     /// OMDb key (free at omdbapi.com) for Rotten Tomatoes, IMDb and Metacritic
@@ -116,6 +133,7 @@ pub struct Config {
     /// Watch library folders and sync when files appear/disappear (default true).
     #[serde(default = "default_true")]
     pub watch: bool,
+    /// Library folders (`[[library]]` blocks).
     #[serde(default, rename = "library")]
     pub libraries: Vec<Library>,
 }
@@ -140,8 +158,10 @@ impl Default for Config {
 }
 
 impl PlayerMode {
+    /// Every value, in the order the UI offers them.
     pub const ALL: [PlayerMode; 3] = [PlayerMode::Auto, PlayerMode::Embedded, PlayerMode::External];
 
+    /// The value as written in `config.toml`.
     pub fn as_str(self) -> &'static str {
         match self {
             PlayerMode::Auto => "auto",
@@ -150,6 +170,7 @@ impl PlayerMode {
         }
     }
 
+    /// Human-readable name for the UI.
     pub fn label(self) -> &'static str {
         match self {
             PlayerMode::Auto => "Built-in, or mpv window if libmpv is missing",
@@ -162,16 +183,18 @@ impl PlayerMode {
 /// Limits enforced when saving settings.
 pub const CONCURRENCY_RANGE: std::ops::RangeInclusive<usize> = 1..=32;
 
+/// XDG config / data / cache directories for marquee.
 pub fn project_dirs() -> Result<ProjectDirs> {
-    ProjectDirs::from("", "", "marquee")
-        .ok_or_else(|| Error::Config("could not determine home directory".into()))
+    ProjectDirs::from("", "", "marquee").ok_or_else(|| Error::Config("could not determine home directory".into()))
 }
 
+/// `~/.config/marquee/config.toml`.
 pub fn default_config_path() -> Result<PathBuf> {
     Ok(project_dirs()?.config_dir().join("config.toml"))
 }
 
 impl Config {
+    /// Read and parse a config file, applying the `TMDB_API_KEY` override.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let mut cfg = Self::parse(&text)?;
@@ -189,6 +212,7 @@ impl Config {
         Self::parse(&read_or_starter(path)?)
     }
 
+    /// Parse config text (expands `~`, drops empty keys).
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg: Config = toml::from_str(text)?;
         for lib in &mut cfg.libraries {
@@ -202,6 +226,7 @@ impl Config {
         Ok(cfg)
     }
 
+    /// The database file: `db_path` if set, else the XDG data dir.
     pub fn db_path(&self) -> Result<PathBuf> {
         match &self.db_path {
             Some(p) => Ok(p.clone()),
@@ -275,7 +300,11 @@ pub fn add_library(path: &Path, folder: &Path, kind: LibraryKind) -> Result<Vec<
             return Err(Error::Config(format!("{} is already a library folder", folder.display())));
         }
         if folder.starts_with(&lib.path) {
-            return Err(Error::Config(format!("{} is inside the library folder {}", folder.display(), lib.path.display())));
+            return Err(Error::Config(format!(
+                "{} is inside the library folder {}",
+                folder.display(),
+                lib.path.display()
+            )));
         }
         if lib.path.starts_with(&folder) {
             return Err(Error::Config(format!(
@@ -385,7 +414,12 @@ pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
             Some(new.tmdb_concurrency.to_string()),
             new.tmdb_concurrency == d.tmdb_concurrency,
         ),
-        ("download_stills", old.download_stills != new.download_stills, Some(b(new.download_stills)), new.download_stills),
+        (
+            "download_stills",
+            old.download_stills != new.download_stills,
+            Some(b(new.download_stills)),
+            new.download_stills,
+        ),
         ("player", old.player != new.player, Some(s(new.player.as_str())), new.player == d.player),
         ("mpv_path", old.mpv_path != new.mpv_path, Some(s(new.mpv_path.trim())), new.mpv_path == d.mpv_path),
         (
@@ -395,7 +429,12 @@ pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
             new.mpv_args.is_empty(),
         ),
         ("watch", old.watch != new.watch, Some(b(new.watch)), new.watch),
-        ("follow_symlinks", old.follow_symlinks != new.follow_symlinks, Some(b(new.follow_symlinks)), !new.follow_symlinks),
+        (
+            "follow_symlinks",
+            old.follow_symlinks != new.follow_symlinks,
+            Some(b(new.follow_symlinks)),
+            !new.follow_symlinks,
+        ),
         ("db_path", old.db_path != new.db_path, path_str(&new.db_path)?, new.db_path.is_none()),
     ];
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -588,7 +627,11 @@ mod tests {
         let ghost_parent = dir.join("Videos");
         std::fs::create_dir_all(&ghost_parent).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, format!("{text}\n[[library]]\npath = {:?}\nkind = \"movies\"\n", ghost_parent.join("Gone"))).unwrap();
+        std::fs::write(
+            &path,
+            format!("{text}\n[[library]]\npath = {:?}\nkind = \"movies\"\n", ghost_parent.join("Gone")),
+        )
+        .unwrap();
         assert_eq!(add_library(&path, &ghost_parent, LibraryKind::Mixed).unwrap(), vec![ghost_parent.join("Gone")]);
         assert!(remove_library(&path, &ghost_parent).unwrap());
 
@@ -610,7 +653,11 @@ mod tests {
         let path = dir.join("config.toml");
         let original = format!(
             "{}\nmpv_args = [\n  \"--fs\", # full\n  \"--a=[x]\",\n]\n# keep me\n\n[[library]]\npath = \"/m\"\nkind = \"movies\"\n",
-            EXAMPLE.replace("tmdb_api_key = \"\"", "tmdb_api_key = \"old\"   # my key").split("# kind = ").next().unwrap()
+            EXAMPLE
+                .replace("tmdb_api_key = \"\"", "tmdb_api_key = \"old\"   # my key")
+                .split("# kind = ")
+                .next()
+                .unwrap()
         );
         std::fs::write(&path, &original).unwrap();
         let mut c = Config::load_file(&path).unwrap();

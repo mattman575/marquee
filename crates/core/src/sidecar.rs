@@ -9,17 +9,22 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex_lite::Regex;
 
+/// The fields marquee reads from a Kodi-style `.nfo` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nfo {
+    /// Title.
     pub title: Option<String>,
+    /// Year.
     pub year: Option<u16>,
+    /// TMDB id (`<uniqueid type="tmdb">` or `<tmdbid>`).
     pub tmdb_id: Option<u32>,
+    /// IMDb id.
     pub imdb_id: Option<String>,
+    /// Plot summary.
     pub plot: Option<String>,
 }
 
-static TMDB_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"themoviedb\.org/(?:movie|tv)/(\d+)").unwrap());
+static TMDB_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"themoviedb\.org/(?:movie|tv)/(\d+)").unwrap());
 static IMDB_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(tt\d{7,9})\b").unwrap());
 
 fn year_of(s: &str) -> Option<u16> {
@@ -33,6 +38,7 @@ fn set_once<T>(slot: &mut Option<T>, v: Option<T>) {
     }
 }
 
+/// Parse an `.nfo` file; None if it is unreadable or not XML.
 pub fn read_nfo(path: &Path) -> Option<Nfo> {
     let bytes = std::fs::read(path).ok()?;
     Some(parse_nfo(&String::from_utf8_lossy(&bytes)))
@@ -60,7 +66,10 @@ pub fn parse_nfo(text: &str) -> Nfo {
                     if name == "uniqueid"
                         && let Ok(Some(attr)) = e.try_get_attribute("type")
                     {
-                        uniqueid_type = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.to_ascii_lowercase());
+                        uniqueid_type = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .ok()
+                            .map(|v| v.to_ascii_lowercase());
                     }
                     field = Some(name);
                     buf.clear();
@@ -134,13 +143,17 @@ pub struct DirListing {
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
+/// Kind of local artwork.
 #[derive(Debug, Clone, Copy)]
 pub enum Art {
+    /// poster / folder / cover image.
     Poster,
+    /// fanart / backdrop image.
     Fanart,
 }
 
 impl DirListing {
+    /// List a folder once (missing folder = empty listing).
     pub fn read(dir: &Path) -> Self {
         let entries = std::fs::read_dir(dir)
             .into_iter()
@@ -152,6 +165,7 @@ impl DirListing {
         DirListing { entries }
     }
 
+    /// A file in the folder by lower-case name.
     pub fn get(&self, name: &str) -> Option<&Path> {
         self.entries.get(&name.to_lowercase()).map(PathBuf::as_path)
     }

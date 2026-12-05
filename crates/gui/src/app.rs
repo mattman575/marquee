@@ -4,27 +4,27 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Key as KeyCode, Layout, Mesh, PointerButton, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, UiBuilder, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Key as KeyCode, Layout, Mesh, PointerButton, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, UiBuilder, Vec2, pos2, vec2,
 };
-use marquee_core::images::{FANART_WIDTHS, POSTER_WIDTHS, STILL_WIDTHS, best_width};
 use marquee_core::db::watch::WatchTarget;
+use marquee_core::images::{FANART_WIDTHS, POSTER_WIDTHS, STILL_WIDTHS, best_width};
 use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, PlaylistDetail, PlaylistRow, ShowDetail, WatchState};
-use marquee_core::quality;
 use marquee_core::player::format_time;
+use marquee_core::quality;
 
 use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, SyncJob, ToReader};
-use crate::player::{Embedded, GetProcFn};
-use crate::player_ui::{self, PlayerUi};
-use marquee_core::config::PlayerMode;
-use marquee_core::player::PlayRequest;
 use crate::browse::{self, Browse, Filter, Sort};
 use crate::fix::{FixAction, FixDialog};
 use crate::folders::{FolderAction, FoldersDialog};
-use crate::settings::{Section, SettingsAction, SettingsDialog};
-use marquee_core::config::Library as LibraryFolder;
 use crate::images::{ImageLoader, Key, TextureCache};
+use crate::player::{Embedded, GetProcFn};
+use crate::player_ui::{self, PlayerUi};
+use crate::settings::{Section, SettingsAction, SettingsDialog};
 use crate::shots::{Shots, Step};
+use marquee_core::config::Library as LibraryFolder;
+use marquee_core::config::PlayerMode;
+use marquee_core::player::PlayRequest;
 
 const CARD_MIN_W: f32 = 150.0;
 const GAP: f32 = 18.0;
@@ -50,22 +50,49 @@ enum View {
 
 /// Something a page asked for; carried out after drawing.
 enum Action {
-    Play { file_id: i64, from_start: bool },
-    SetWatched { target: WatchTarget, watched: bool },
-    Fix { shows: bool, id: i64, title: String, year: Option<u16>, current: Option<u32> },
-    Favorite { show: bool, id: i64, favorite: bool },
+    Play {
+        file_id: i64,
+        from_start: bool,
+    },
+    SetWatched {
+        target: WatchTarget,
+        watched: bool,
+    },
+    Fix {
+        shows: bool,
+        id: i64,
+        title: String,
+        year: Option<u16>,
+        current: Option<u32>,
+    },
+    Favorite {
+        show: bool,
+        id: i64,
+        favorite: bool,
+    },
     /// Playlist edits and other plain backend requests.
     Send(ToReader),
     /// Ask for a name, then create a playlist (with this movie in it).
-    NewPlaylist { movie: Option<i64> },
-    RenamePlaylist { id: i64, name: String },
-    DeletePlaylist { id: i64, name: String },
+    NewPlaylist {
+        movie: Option<i64>,
+    },
+    RenamePlaylist {
+        id: i64,
+        name: String,
+    },
+    DeletePlaylist {
+        id: i64,
+        name: String,
+    },
     OpenMovie(i64),
     OpenPlaylist(i64),
     /// Play these files one after another (each only if the one before was finished).
     PlayAll(Vec<i64>),
     /// Movies grid narrowed to a tag, or searched for a name.
-    Browse { tag: Option<String>, query: Option<String> },
+    Browse {
+        tag: Option<String>,
+        query: Option<String>,
+    },
 }
 
 /// Small name prompt for new / renamed playlists.
@@ -361,7 +388,8 @@ impl MarqueeApp {
                     },
                 },
                 FromBackend::Watching { dirs, warnings } => {
-                    self.watching = if dirs > 0 { format!("Watching {dirs} folders for changes") } else { String::new() };
+                    self.watching =
+                        if dirs > 0 { format!("Watching {dirs} folders for changes") } else { String::new() };
                     if let Some(w) = warnings.first() {
                         self.status = format!("Warning: {w}");
                         self.watching = format!("{}\n{}", self.watching, warnings.join("\n")).trim().to_owned();
@@ -509,7 +537,9 @@ impl MarqueeApp {
 
     fn fix_action(&mut self, action: FixAction) {
         match action {
-            FixAction::Search { shows, query, year, seq } => self.backend.send(ToReader::Search { shows, query, year, seq }),
+            FixAction::Search { shows, query, year, seq } => {
+                self.backend.send(ToReader::Search { shows, query, year, seq })
+            }
             FixAction::Apply { shows, id, tmdb_id, title } => self.backend.fix(shows, id, tmdb_id, title),
             FixAction::Close => self.fix = None,
         }
@@ -565,7 +595,8 @@ impl MarqueeApp {
                 };
                 ui.label(RichText::new(title).size(18.0).strong());
                 ui.add_space(8.0);
-                let field = ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Name").desired_width(f32::INFINITY));
+                let field =
+                    ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Name").desired_width(f32::INFINITY));
                 if !field.has_focus() && !field.lost_focus() {
                     field.request_focus();
                 }
@@ -608,7 +639,8 @@ impl MarqueeApp {
                 ui.label("The movies stay in your library.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let delete = egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(180, 60, 60));
+                    let delete = egui::Button::new(RichText::new("Delete").color(Color32::WHITE))
+                        .fill(Color32::from_rgb(180, 60, 60));
                     if ui.add(delete).clicked() {
                         self.backend.send(ToReader::DeletePlaylist(id));
                         if matches!(self.view, View::Playlist { id: open, .. } if open == id) {
@@ -631,8 +663,7 @@ impl MarqueeApp {
             if matches!(self.view, View::Grid) {
                 ui.label(RichText::new("marquee").size(18.0).strong());
                 ui.add_space(16.0);
-                let (movies, shows) =
-                    self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
+                let (movies, shows) = self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
                 ui.selectable_value(&mut self.tab, Tab::Movies, format!("Movies  {movies}"));
                 ui.selectable_value(&mut self.tab, Tab::Shows, format!("Shows  {shows}"));
                 ui.selectable_value(&mut self.tab, Tab::Playlists, format!("Playlists  {}", self.playlists.len()));
@@ -647,7 +678,8 @@ impl MarqueeApp {
                     if std::mem::take(&mut self.focus_search) {
                         search.request_focus();
                     }
-                    if !self.browse[i].query.is_empty() && ui.small_button("x").on_hover_text("Clear search").clicked() {
+                    if !self.browse[i].query.is_empty() && ui.small_button("x").on_hover_text("Clear search").clicked()
+                    {
                         self.browse[i].query.clear();
                     }
                 }
@@ -657,7 +689,8 @@ impl MarqueeApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(MARGIN - 8.0);
                 let sync = ui.add_enabled(!self.syncing, egui::Button::new("Sync"));
-                if ui.button("Settings").on_hover_text("All settings: folders, metadata, playback… (Ctrl+,)").clicked() {
+                if ui.button("Settings").on_hover_text("All settings: folders, metadata, playback… (Ctrl+,)").clicked()
+                {
                     self.open_settings(Section::Library);
                 }
                 let pick = egui::Button::new(RichText::new("Choose media folder…").strong().color(Color32::WHITE))
@@ -675,7 +708,9 @@ impl MarqueeApp {
                     ui.spinner();
                 }
                 match &self.playing {
-                    Some(line) => ui.add(egui::Label::new(RichText::new(line).color(ui.visuals().selection.stroke.color)).truncate()),
+                    Some(line) => ui.add(
+                        egui::Label::new(RichText::new(line).color(ui.visuals().selection.stroke.color)).truncate(),
+                    ),
                     None => ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate()),
                 };
             });
@@ -768,7 +803,9 @@ impl eframe::App for MarqueeApp {
                     _ => self.view = View::Grid,
                 }
             }
-            let find = ui.input(|i| (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash)));
+            let find = ui.input(|i| {
+                (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash))
+            });
             if find && self.fix.is_none() {
                 if self.tab == Tab::Playlists {
                     self.tab = Tab::Movies;
@@ -941,7 +978,9 @@ impl eframe::App for MarqueeApp {
 
         if let Some(shots) = &mut self.shots {
             let view_ready = detail_state(&self.view) != Some(false);
-            let fix_ready = self.fix.as_ref().is_none_or(|f| !matches!(f.state, crate::fix::FixState::Searching | crate::fix::FixState::Applying(_)));
+            let fix_ready = self.fix.as_ref().is_none_or(|f| {
+                !matches!(f.state, crate::fix::FixState::Searching | crate::fix::FixState::Applying(_))
+            });
             let player_ready = match &self.embedded {
                 Some(Ok(_)) if self.in_player && shots.waiting_for_end => false,
                 Some(Ok(p)) if self.in_player => {
@@ -952,7 +991,8 @@ impl eframe::App for MarqueeApp {
                 _ => true,
             };
             self.player_ui.pin_controls = true;
-            let folders_ready = self.folders.as_ref().is_none_or(|d| !d.busy) && self.settings.as_ref().is_none_or(|d| !d.is_saving());
+            let folders_ready =
+                self.folders.as_ref().is_none_or(|d| !d.busy) && self.settings.as_ref().is_none_or(|d| !d.is_saving());
             let ready = folders_ready
                 && self.library.is_some()
                 && (art_settled || self.in_player)
@@ -1045,7 +1085,13 @@ impl eframe::App for MarqueeApp {
                     self.refresh_visible();
                     let first = self.visible.as_ref().and_then(|v| v.rows.first()).copied();
                     if let Some(m) = first.and_then(|i| self.library.as_ref()?.movies.get(i)) {
-                        let a = Action::Fix { shows: false, id: m.id, title: m.title.clone(), year: m.year, current: m.tmdb_id };
+                        let a = Action::Fix {
+                            shows: false,
+                            id: m.id,
+                            title: m.title.clone(),
+                            year: m.year,
+                            current: m.tmdb_id,
+                        };
                         self.act(a);
                     }
                 }
@@ -1089,14 +1135,15 @@ fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], ratings: &[S
         }
         ui.add_space(12.0);
         if !genres.is_empty() {
-            egui::ComboBox::from_id_salt("genre")
-                .selected_text(b.genre.as_deref().unwrap_or("All genres"))
-                .show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("genre").selected_text(b.genre.as_deref().unwrap_or("All genres")).show_ui(
+                ui,
+                |ui| {
                     ui.selectable_value(&mut b.genre, None, "All genres");
                     for g in genres {
                         ui.selectable_value(&mut b.genre, Some(g.clone()), g);
                     }
-                });
+                },
+            );
         }
         if !ratings.is_empty() {
             egui::ComboBox::from_id_salt("rated")
@@ -1252,24 +1299,32 @@ fn paint_check(ui: &egui::Ui, center: egui::Pos2, r: f32) {
     let painter = ui.painter();
     painter.circle_filled(center, r, accent(ui));
     let stroke = Stroke::new(2.2, Color32::WHITE);
-    let (a, b, c) = (
-        center + vec2(-r * 0.45, 0.0),
-        center + vec2(-r * 0.12, r * 0.35),
-        center + vec2(r * 0.48, -r * 0.35),
-    );
+    let (a, b, c) =
+        (center + vec2(-r * 0.45, 0.0), center + vec2(-r * 0.12, r * 0.35), center + vec2(r * 0.48, -r * 0.35));
     painter.line_segment([a, b], stroke);
     painter.line_segment([b, c], stroke);
 }
 
 fn paint_progress(ui: &egui::Ui, rect: Rect, progress: f32) {
     let bar = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 5.0), rect.max);
-    ui.painter().rect_filled(bar, CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: RADIUS }, Color32::from_black_alpha(170));
+    ui.painter().rect_filled(
+        bar,
+        CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: RADIUS },
+        Color32::from_black_alpha(170),
+    );
     let fill = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * progress.clamp(0.0, 1.0), bar.max.y));
     ui.painter().rect_filled(fill, CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: 0 }, accent(ui));
 }
 
 /// Primary + secondary play buttons and the watched toggle.
-fn play_controls(ui: &mut egui::Ui, file_id: Option<i64>, label: &str, watch: Option<&WatchState>, target: WatchTarget, action: &mut Option<Action>) {
+fn play_controls(
+    ui: &mut egui::Ui,
+    file_id: Option<i64>,
+    label: &str,
+    watch: Option<&WatchState>,
+    target: WatchTarget,
+    action: &mut Option<Action>,
+) {
     let resume = watch.and_then(|w| w.resume_point());
     let watched = watch.is_some_and(|w| w.watched);
     ui.horizontal(|ui| {
@@ -1406,12 +1461,13 @@ fn hero(ui: &mut egui::Ui, art: &mut Art, fanart: Option<&str>, poster: Option<&
 }
 
 fn body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .inner_margin(egui::Margin { left: MARGIN as i8, right: MARGIN as i8, top: 12, bottom: 32 })
-        .show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: MARGIN as i8, right: MARGIN as i8, top: 12, bottom: 32 }).show(
+        ui,
+        |ui| {
             ui.set_max_width(ui.available_width().min(1000.0));
             add(ui);
-        });
+        },
+    );
 }
 
 fn meta_line(parts: &[Option<String>]) -> String {
@@ -1432,7 +1488,13 @@ fn fmt_size(bytes: i64) -> String {
 }
 
 /// Match status line plus the "Fix match…" button.
-fn match_note(ui: &mut egui::Ui, state: &str, tmdb_id: Option<u32>, action: &mut Option<Action>, fix: impl FnOnce() -> Action) {
+fn match_note(
+    ui: &mut egui::Ui,
+    state: &str,
+    tmdb_id: Option<u32>,
+    action: &mut Option<Action>,
+    fix: impl FnOnce() -> Action,
+) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         let (note, button) = match (state, tmdb_id) {
@@ -1464,8 +1526,7 @@ fn files_section(ui: &mut egui::Ui, files: &[FileRow], action: &mut Option<Actio
                     ui.label(RichText::new(r).strong()).on_hover_text(q.summary());
                 }
             }
-            ui.add(egui::Label::new(RichText::new(&f.path).monospace().small()).truncate())
-                .on_hover_text(&f.path);
+            ui.add(egui::Label::new(RichText::new(&f.path).monospace().small()).truncate()).on_hover_text(&f.path);
         });
     }
 }
@@ -1483,13 +1544,23 @@ fn movie_page(
         area = area.vertical_scroll_offset(y);
     }
     area.show(ui, |ui| {
-        let meta = meta_line(&[d.year.map(|y| y.to_string()), d.certification.clone(), runtime(d.runtime_min), d.genres.clone()]);
+        let meta = meta_line(&[
+            d.year.map(|y| y.to_string()),
+            d.certification.clone(),
+            runtime(d.runtime_min),
+            d.genres.clone(),
+        ]);
         hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
         body(ui, |ui| {
             play_controls(ui, d.files.first().map(|f| f.id), "", d.watch.as_ref(), WatchTarget::Movie(d.id), action);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                favorite_button(ui, d.favorite, || Action::Favorite { show: false, id: d.id, favorite: !d.favorite }, action);
+                favorite_button(
+                    ui,
+                    d.favorite,
+                    || Action::Favorite { show: false, id: d.id, favorite: !d.favorite },
+                    action,
+                );
                 playlist_menu(ui, d, playlists, action);
             });
             scores(ui, d);
@@ -1520,7 +1591,8 @@ fn movie_page(
 }
 
 fn favorite_button(ui: &mut egui::Ui, favorite: bool, toggle: impl FnOnce() -> Action, action: &mut Option<Action>) {
-    let (text, tip) = if favorite { ("Favorite", "Remove from favorites") } else { ("Add to favorites", "Mark as a favorite") };
+    let (text, tip) =
+        if favorite { ("Favorite", "Remove from favorites") } else { ("Add to favorites", "Mark as a favorite") };
     let mut label = RichText::new(format!("      {text}"));
     if favorite {
         label = label.color(HEART_RED);
@@ -1605,7 +1677,8 @@ fn scores(ui: &mut egui::Ui, d: &MovieDetail) {
         }
     });
     if any {
-        row.response.on_hover_text("Rotten Tomatoes, IMDb and Metacritic scores need an OMDb key (Settings > Metadata)");
+        row.response
+            .on_hover_text("Rotten Tomatoes, IMDb and Metacritic scores need an OMDb key (Settings > Metadata)");
     } else {
         ui.add_space(-row.response.rect.height());
     }
@@ -1641,7 +1714,10 @@ fn movie_facts(ui: &mut egui::Ui, d: &MovieDetail, action: &mut Option<Action>) 
             ui.add(egui::Label::new(v).wrap());
             ui.end_row();
         };
-        let directors = d.directors.as_deref().map(|_| if browse::list(d.directors.as_deref()).count() > 1 { "Directors" } else { "Director" });
+        let directors = d
+            .directors
+            .as_deref()
+            .map(|_| if browse::list(d.directors.as_deref()).count() > 1 { "Directors" } else { "Director" });
         people(ui, directors.unwrap_or("Director"), &d.directors, action);
         people(ui, "Writers", &d.writers, action);
         plain(ui, "Studio", d.studios.as_deref());
@@ -1697,7 +1773,12 @@ fn tags_section(ui: &mut egui::Ui, d: &MovieDetail, action: &mut Option<Action>)
 // ---------------------------------------------------------------- playlists
 
 /// Playlist cards (poster of the first movie) plus "New playlist". Returns a clicked id.
-fn playlists_grid(ui: &mut egui::Ui, art: &mut Art, playlists: &[PlaylistRow], action: &mut Option<Action>) -> Option<i64> {
+fn playlists_grid(
+    ui: &mut egui::Ui,
+    art: &mut Art,
+    playlists: &[PlaylistRow],
+    action: &mut Option<Action>,
+) -> Option<i64> {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(MARGIN);
@@ -1759,9 +1840,11 @@ fn playlist_page(ui: &mut egui::Ui, art: &mut Art, d: &PlaylistDetail, action: &
                 }
             });
             ui.label(
-                RichText::new("Each movie starts after the one before is watched to the end; stopping early ends the playlist.")
-                    .weak()
-                    .small(),
+                RichText::new(
+                    "Each movie starts after the one before is watched to the end; stopping early ends the playlist.",
+                )
+                .weak()
+                .small(),
             );
             ui.add_space(14.0);
             if d.items.is_empty() {
@@ -1782,7 +1865,9 @@ fn playlist_page(ui: &mut egui::Ui, art: &mut Art, d: &PlaylistDetail, action: &
                     }
                     ui.vertical(|ui| {
                         ui.add_space(12.0);
-                        let title = ui.add(egui::Label::new(RichText::new(&item.title).strong().size(15.0)).sense(Sense::click()));
+                        let title = ui.add(
+                            egui::Label::new(RichText::new(&item.title).strong().size(15.0)).sense(Sense::click()),
+                        );
                         if title.clicked() || poster.clicked() {
                             *action = Some(Action::OpenMovie(item.movie_id));
                         }
@@ -1790,12 +1875,24 @@ fn playlist_page(ui: &mut egui::Ui, art: &mut Art, d: &PlaylistDetail, action: &
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         let missing = item.file_id.is_none().then(|| "file missing".to_owned());
-                        ui.label(RichText::new(meta_line(&[item.year.map(|y| y.to_string()), runtime(item.runtime_min), missing])).weak());
+                        ui.label(
+                            RichText::new(meta_line(&[
+                                item.year.map(|y| y.to_string()),
+                                runtime(item.runtime_min),
+                                missing,
+                            ]))
+                            .weak(),
+                        );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mv = |to: usize| Action::Send(ToReader::MoveInPlaylist { playlist: d.id, movie: item.movie_id, to });
+                        let mv = |to: usize| {
+                            Action::Send(ToReader::MoveInPlaylist { playlist: d.id, movie: item.movie_id, to })
+                        };
                         if ui.button("Remove").clicked() {
-                            *action = Some(Action::Send(ToReader::RemoveFromPlaylist { playlist: d.id, movie: item.movie_id }));
+                            *action = Some(Action::Send(ToReader::RemoveFromPlaylist {
+                                playlist: d.id,
+                                movie: item.movie_id,
+                            }));
                         }
                         if ui.add_enabled(i < last, egui::Button::new("Down")).on_hover_text("Move down").clicked() {
                             *action = Some(mv(i + 1));
@@ -1826,12 +1923,7 @@ fn next_up(d: &ShowDetail) -> Option<(u32, &EpisodeDetail)> {
 
 fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usize, action: &mut Option<Action>) {
     ScrollArea::vertical().id_salt(("show", d.id)).auto_shrink([false, false]).show(ui, |ui| {
-        let meta = meta_line(&[
-            d.year.map(|y| y.to_string()),
-            d.status.clone(),
-            d.genres.clone(),
-            rating(d.rating),
-        ]);
+        let meta = meta_line(&[d.year.map(|y| y.to_string()), d.status.clone(), d.genres.clone(), rating(d.rating)]);
         hero(ui, art, d.fanart_cache.as_deref(), d.poster_cache.as_deref(), &d.title, &meta);
         body(ui, |ui| {
             if let Some((s, e)) = next_up(d) {
@@ -1846,7 +1938,12 @@ fn show_page(ui: &mut egui::Ui, art: &mut Art, d: &ShowDetail, season: &mut usiz
                 );
                 ui.add_space(14.0);
             }
-            favorite_button(ui, d.favorite, || Action::Favorite { show: true, id: d.id, favorite: !d.favorite }, action);
+            favorite_button(
+                ui,
+                d.favorite,
+                || Action::Favorite { show: true, id: d.id, favorite: !d.favorite },
+                action,
+            );
             ui.add_space(10.0);
             if let Some(o) = &d.original_title {
                 ui.label(RichText::new(o).weak());
@@ -1904,7 +2001,11 @@ fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail, action: &mut
             match art.get(e.still_cache.as_deref(), STILL_WIDTHS, still.x) {
                 Some(tex) => paint_cover(ui, &tex, rect, Color32::WHITE),
                 None => {
-                    ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), ui.visuals().faint_bg_color.gamma_multiply(2.5));
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(RADIUS),
+                        ui.visuals().faint_bg_color.gamma_multiply(2.5),
+                    );
                     ui.painter().text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -1922,7 +2023,13 @@ fn episode_row(ui: &mut egui::Ui, art: &mut Art, e: &EpisodeDetail, action: &mut
             }
             if still_resp.hovered() && file.is_some() {
                 ui.painter().rect_filled(rect, RADIUS, Color32::from_black_alpha(110));
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Play", FontId::proportional(18.0), Color32::WHITE);
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Play",
+                    FontId::proportional(18.0),
+                    Color32::WHITE,
+                );
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }

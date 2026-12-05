@@ -51,7 +51,9 @@ pub struct Changes {
 
 /// Result of setting up the watches.
 pub struct Watching {
+    /// Folders being watched.
     pub dirs: usize,
+    /// Problems worth showing (unmounted folders, walk errors).
     pub warnings: Vec<String>,
     /// Stops the watcher (None if nothing could be watched; no threads run then).
     pub stop: Option<Stopper>,
@@ -65,6 +67,7 @@ pub struct Stopper {
 }
 
 impl Stopper {
+    /// Stop watching and wait for the thread to end.
     pub fn stop(mut self) {
         self.flag.store(true, Ordering::Release);
         // Removing a watch queues an IN_IGNORED event, which wakes the
@@ -298,7 +301,8 @@ mod tests {
         let root = tempdir("stop");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = Arc::clone(&seen);
-        let w = spawn(vec![root.clone()], false, Duration::from_millis(100), move |c| s.lock().unwrap().push(c)).unwrap();
+        let w =
+            spawn(vec![root.clone()], false, Duration::from_millis(100), move |c| s.lock().unwrap().push(c)).unwrap();
         w.stop.expect("watching one folder").stop();
         thread::sleep(Duration::from_millis(100));
         std::fs::write(root.join("after.mkv"), "x").unwrap();

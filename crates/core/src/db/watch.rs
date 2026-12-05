@@ -14,7 +14,9 @@ pub const MIN_RESUME_S: f64 = 30.0;
 /// What a playback updates. A multi-episode file updates every episode in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchTarget {
+    /// A movie row id.
     Movie(i64),
+    /// Episode row ids (several for a multi-episode file).
     Episodes(Vec<i64>),
 }
 
@@ -42,9 +44,13 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WatchState> {
 /// State of a movie, or of the first episode of a (multi-episode) file.
 pub fn watch_state(conn: &Connection, target: &WatchTarget) -> Result<Option<WatchState>> {
     let (sql, id) = match target {
-        WatchTarget::Movie(id) => ("SELECT position_s, duration_s, watched, last_played FROM watch_state WHERE movie_id = ?1", *id),
+        WatchTarget::Movie(id) => {
+            ("SELECT position_s, duration_s, watched, last_played FROM watch_state WHERE movie_id = ?1", *id)
+        }
         WatchTarget::Episodes(ids) => match ids.first() {
-            Some(id) => ("SELECT position_s, duration_s, watched, last_played FROM watch_state WHERE episode_id = ?1", *id),
+            Some(id) => {
+                ("SELECT position_s, duration_s, watched, last_played FROM watch_state WHERE episode_id = ?1", *id)
+            }
             None => return Ok(None),
         },
     };
@@ -77,8 +83,14 @@ fn upsert(
 ) -> Result<()> {
     match target {
         WatchTarget::Movie(id) => {
-            conn.prepare_cached(UPSERT_MOVIE)?
-                .execute(params![id, position, duration, watched, last_played, force_watched])?;
+            conn.prepare_cached(UPSERT_MOVIE)?.execute(params![
+                id,
+                position,
+                duration,
+                watched,
+                last_played,
+                force_watched
+            ])?;
         }
         WatchTarget::Episodes(ids) => {
             let mut stmt = conn.prepare_cached(UPSERT_EPISODE)?;
@@ -117,10 +129,8 @@ pub fn set_watched(conn: &Connection, target: &WatchTarget, watched: bool) -> Re
 
 /// Which item(s) a file belongs to.
 pub fn target_for_file(conn: &Connection, file_id: i64) -> Result<Option<WatchTarget>> {
-    let movie: Option<i64> = conn
-        .query_row("SELECT movie_id FROM files WHERE id = ?1", [file_id], |r| r.get(0))
-        .optional()?
-        .flatten();
+    let movie: Option<i64> =
+        conn.query_row("SELECT movie_id FROM files WHERE id = ?1", [file_id], |r| r.get(0)).optional()?.flatten();
     if let Some(m) = movie {
         return Ok(Some(WatchTarget::Movie(m)));
     }
@@ -137,17 +147,22 @@ pub fn target_for_file(conn: &Connection, file_id: i64) -> Result<Option<WatchTa
 /// "Lost – S01E02 – Pilot") and the item(s) it updates.
 #[derive(Debug, Clone)]
 pub struct Playable {
+    /// File row id.
     pub file_id: i64,
+    /// Absolute file path.
     pub path: String,
+    /// Title for the player window.
     pub title: String,
+    /// The movie or episodes being played.
     pub target: WatchTarget,
+    /// Current watch state, if it has been played before.
     pub state: Option<WatchState>,
 }
 
+/// What playing a file needs: path, title, target and resume state.
 pub fn playable(conn: &Connection, file_id: i64) -> Result<Option<Playable>> {
-    let path: Option<String> = conn
-        .query_row("SELECT path FROM files WHERE id = ?1 AND missing = 0", [file_id], |r| r.get(0))
-        .optional()?;
+    let path: Option<String> =
+        conn.query_row("SELECT path FROM files WHERE id = ?1 AND missing = 0", [file_id], |r| r.get(0)).optional()?;
     let Some(path) = path else { return Ok(None) };
     let Some(target) = target_for_file(conn, file_id)? else { return Ok(None) };
     let title = match &target {
@@ -179,9 +194,8 @@ pub fn playable(conn: &Connection, file_id: i64) -> Result<Option<Playable>> {
 /// Resolve a CLI argument: an exact file path, else the best movie whose title
 /// contains `query` (its largest present file).
 pub fn find_playable(conn: &Connection, query: &str) -> Result<Option<Playable>> {
-    let by_path: Option<i64> = conn
-        .query_row("SELECT id FROM files WHERE path = ?1 AND missing = 0", [query], |r| r.get(0))
-        .optional()?;
+    let by_path: Option<i64> =
+        conn.query_row("SELECT id FROM files WHERE path = ?1 AND missing = 0", [query], |r| r.get(0)).optional()?;
     let file_id = match by_path {
         Some(id) => Some(id),
         None => conn
@@ -207,7 +221,11 @@ mod tests {
 
     fn setup() -> (Connection, i64, i64) {
         let conn = crate::db::open_in_memory().unwrap();
-        let m = queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat".into(), year: Some(1995), ..Default::default() }).unwrap();
+        let m = queries::find_or_create_movie(
+            &conn,
+            &MovieRecord { title: "Heat".into(), year: Some(1995), ..Default::default() },
+        )
+        .unwrap();
         let f = queries::upsert_file(&conn, "/m/heat.mkv", 1, 1, "/m", Some(m)).unwrap();
         (conn, m, f)
     }
@@ -256,7 +274,9 @@ mod tests {
     #[test]
     fn eof_marks_watched_and_multi_episode_files_update_all() {
         let conn = crate::db::open_in_memory().unwrap();
-        let show = queries::find_or_create_show(&conn, &queries::ShowRecord { title: "Lost".into(), ..Default::default() }).unwrap();
+        let show =
+            queries::find_or_create_show(&conn, &queries::ShowRecord { title: "Lost".into(), ..Default::default() })
+                .unwrap();
         let season = queries::find_or_create_season(&conn, show, 1).unwrap();
         let e1 = queries::find_or_create_episode(&conn, season, 1, None).unwrap();
         let e2 = queries::find_or_create_episode(&conn, season, 2, None).unwrap();

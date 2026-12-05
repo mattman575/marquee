@@ -1,15 +1,21 @@
 use std::fmt;
 
+/// Errors from marquee-core.
 #[derive(Debug)]
 pub enum Error {
+    /// File system error.
     Io(std::io::Error),
+    /// SQLite error.
     Db(rusqlite::Error),
+    /// Invalid configuration or input.
     Config(String),
+    /// mpv could not be started or controlled.
     Player(String),
     /// TMDB / network failure.
     Metadata(String),
 }
 
+/// `Result` with the core [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {

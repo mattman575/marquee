@@ -15,23 +15,45 @@ use crate::db::queries::{self, MovieRecord, ShowRecord};
 use crate::parse::{self, EpisodeGuess, MovieGuess, Parsed, clean::normalize, loose_episode_number};
 use crate::sidecar::{Art, DirListing};
 
+/// File extensions treated as video.
 pub const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "m4v", "mov", "webm", "ts", "wmv"];
 const EXCLUDED_DIRS: &[&str] = &[
-    "sample", "samples", "extras", "featurettes", "trailers", "behind the scenes", "deleted scenes",
-    "interviews", "nc", "ncop", "nced", "creditless", "other",
+    "sample",
+    "samples",
+    "extras",
+    "featurettes",
+    "trailers",
+    "behind the scenes",
+    "deleted scenes",
+    "interviews",
+    "nc",
+    "ncop",
+    "nced",
+    "creditless",
+    "other",
 ];
 const BATCH: usize = 500;
 
+/// What a scan did in one library folder.
 #[derive(Debug, Default)]
 pub struct LibraryReport {
+    /// Library folder.
     pub root: PathBuf,
+    /// What the folder holds.
     pub kind: Option<LibraryKind>,
+    /// Video files found on disk.
     pub found: usize,
+    /// Files skipped because size and mtime were unchanged.
     pub unchanged: usize,
+    /// New files.
     pub added: usize,
+    /// Changed files re-read.
     pub updated: usize,
+    /// Files the parser could not identify.
     pub unknown: usize,
+    /// Not seen on disk at the last scan.
     pub missing: usize,
+    /// Missing files that came back.
     pub restored: usize,
     /// Set if the library was skipped entirely (root not there).
     pub skipped: Option<String>,
@@ -39,18 +61,21 @@ pub struct LibraryReport {
     pub reparsed: bool,
 }
 
+/// What a scan did overall.
 #[derive(Debug, Default)]
 pub struct ScanReport {
+    /// One report per configured library.
     pub libraries: Vec<LibraryReport>,
+    /// Problems worth showing (unmounted folders, walk errors).
     pub warnings: Vec<String>,
 }
 
+/// Has a video extension.
 pub fn is_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|e| VIDEO_EXTS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+    path.extension().and_then(OsStr::to_str).is_some_and(|e| VIDEO_EXTS.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
+/// A sample clip ("-sample" suffix or named "sample").
 pub fn is_sample(path: &Path) -> bool {
     path.file_stem().and_then(OsStr::to_str).is_some_and(|s| {
         let s = s.to_ascii_lowercase();
@@ -58,6 +83,7 @@ pub fn is_sample(path: &Path) -> bool {
     })
 }
 
+/// Folders never scanned: extras, samples, creditless openings, hidden folders…
 pub fn is_excluded_dir(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else { return false };
     name.starts_with('.') || EXCLUDED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
@@ -73,6 +99,7 @@ struct Found {
     changed: bool,
 }
 
+/// Walk every library folder, diff against the DB and ingest new or changed files.
 pub fn scan(conn: &mut Connection, cfg: &Config) -> Result<ScanReport> {
     let mut report = ScanReport::default();
     for lib in &cfg.libraries {
@@ -144,11 +171,8 @@ fn scan_library(
             }
         };
         let size = md.len() as i64;
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs() as i64);
+        let mtime =
+            md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
         lr.found += 1;
 
         match known.remove(&path_str) {
@@ -202,10 +226,8 @@ fn scan_library(
     }
     // Still on disk but not walked: it's in a folder that's excluded now (Extras, NC).
     // Forget it rather than keeping a "missing" row that holds its episodes in place.
-    let (excluded, gone): (Vec<_>, Vec<_>) = known
-        .iter()
-        .filter(|(_, k)| !k.missing)
-        .partition(|(path, _)| Path::new(path.as_str()).is_file());
+    let (excluded, gone): (Vec<_>, Vec<_>) =
+        known.iter().filter(|(_, k)| !k.missing).partition(|(path, _)| Path::new(path.as_str()).is_file());
     let excluded: Vec<i64> = excluded.into_iter().map(|(_, k)| k.id).collect();
     let gone: Vec<i64> = gone.into_iter().map(|(_, k)| k.id).collect();
     let tx = conn.transaction()?;
@@ -338,9 +360,7 @@ fn ingest_episode(
     let season_id = queries::find_or_create_season(conn, show_id, guess.season)?;
 
     let offset = match (&guess.season_dir, guess.season) {
-        (Some(d), s) if s > 0 => {
-            *shows.offsets.entry(d.clone()).or_insert_with(|| absolute_offset(&root.join(d)))
-        }
+        (Some(d), s) if s > 0 => *shows.offsets.entry(d.clone()).or_insert_with(|| absolute_offset(&root.join(d))),
         _ => 0,
     };
     let episodes: Vec<u32> = guess.episodes.iter().map(|&n| if n > offset { n - offset } else { n }).collect();
@@ -350,15 +370,14 @@ fn ingest_episode(
     if guess.episodes.len() == 1 {
         let stem = path.file_stem().and_then(OsStr::to_str);
         let nfo_path = stem.and_then(|s| path.parent().map(|p| p.join(format!("{s}.nfo"))));
-        if let Some(t) = nfo_path.filter(|p| p.is_file()).and_then(|p| crate::sidecar::read_nfo(&p)).and_then(|n| n.title) {
+        if let Some(t) =
+            nfo_path.filter(|p| p.is_file()).and_then(|p| crate::sidecar::read_nfo(&p)).and_then(|n| n.title)
+        {
             title = Some(t);
         }
     }
 
-    episodes
-        .iter()
-        .map(|&n| queries::find_or_create_episode(conn, season_id, n, title.as_deref()))
-        .collect()
+    episodes.iter().map(|&n| queries::find_or_create_episode(conn, season_id, n, title.as_deref())).collect()
 }
 
 #[cfg(test)]
@@ -416,7 +435,11 @@ mod tests {
         touch(&movies, "Inception (2010)/poster.jpg");
         touch(&movies, "Heat.1995.1080p.mkv");
         touch(&movies, "notes.txt");
-        fs::write(movies.join("Heat.1995.1080p.nfo"), "<movie><title>Heat</title><uniqueid type=\"tmdb\">949</uniqueid></movie>").unwrap();
+        fs::write(
+            movies.join("Heat.1995.1080p.nfo"),
+            "<movie><title>Heat</title><uniqueid type=\"tmdb\">949</uniqueid></movie>",
+        )
+        .unwrap();
         touch(&tv, "Lost/Season 1/Lost S01E01-E02.mkv");
         touch(&tv, "Lost/Season 1/Lost S01E03.mkv");
         touch(&tv, "Lost/Specials/Lost S00E01.mkv");
@@ -430,7 +453,10 @@ mod tests {
         assert_eq!(r.libraries[0].added, 3);
         assert_eq!(r.libraries[1].added, 3);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM movies"), 2);
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM files WHERE movie_id = (SELECT id FROM movies WHERE title='Inception')"), 2);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM files WHERE movie_id = (SELECT id FROM movies WHERE title='Inception')"),
+            2
+        );
         assert_eq!(count(&conn, "SELECT tmdb_id FROM movies WHERE title='Heat'"), 949);
         assert_eq!(count(&conn, "SELECT poster_path IS NOT NULL FROM movies WHERE title='Inception'"), 1);
         assert_eq!(count(&conn, "SELECT poster_path IS NULL FROM movies WHERE title='Heat'"), 1);
@@ -476,7 +502,7 @@ mod tests {
     fn absolute_numbers_and_one_time_regroup() {
         let root = tempdir("regroup");
         for n in 26..=37 {
-            touch(&root, &format!("Shows/Attack On Titan/Attack on Titan Season 2/[Anime Time] Attack on Titan - {n}.mkv"));
+            touch(&root, &format!("Shows/Attack On Titan/Attack on Titan Season 2/[Group] Attack on Titan - {n}.mkv"));
         }
         for n in 3..=7 {
             touch(&root, &format!("Shows/Partial/Season 1/[Grp] Partial - {n:02}.mkv"));
@@ -486,10 +512,32 @@ mod tests {
 
         scan(&mut conn, &config).unwrap();
         let aot = "(SELECT id FROM shows WHERE title = 'Attack On Titan')";
-        assert_eq!(count(&conn, &format!("SELECT MIN(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot} AND s.season_number = 2")), 1);
-        assert_eq!(count(&conn, &format!("SELECT MAX(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot}")), 12);
+        assert_eq!(
+            count(
+                &conn,
+                &format!(
+                    "SELECT MIN(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot} AND s.season_number = 2"
+                )
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                &format!(
+                    "SELECT MAX(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot}"
+                )
+            ),
+            12
+        );
         // Merely missing its first episodes: not renumbered.
-        assert_eq!(count(&conn, "SELECT MIN(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id JOIN shows sh ON sh.id = s.show_id WHERE sh.title = 'Partial'"), 3);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT MIN(episode_number) FROM episodes e JOIN seasons s ON s.id = e.season_id JOIN shows sh ON sh.id = s.show_id WHERE sh.title = 'Partial'"
+            ),
+            3
+        );
 
         // An older parser had split the season into its own show and the user watched
         // an episode there: the next scan regroups it and keeps the progress.
@@ -508,7 +556,12 @@ mod tests {
         assert_eq!(r.libraries[0].updated, 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM shows"), 2);
         assert_eq!(
-            count(&conn, &format!("SELECT e.episode_number FROM watch_state w JOIN episodes e ON e.id = w.episode_id JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot}")),
+            count(
+                &conn,
+                &format!(
+                    "SELECT e.episode_number FROM watch_state w JOIN episodes e ON e.id = w.episode_id JOIN seasons s ON s.id = e.season_id WHERE s.show_id = {aot}"
+                )
+            ),
             1
         );
         assert_eq!(queries::parser_version(&conn, root.to_str().unwrap()).unwrap(), parse::VERSION);

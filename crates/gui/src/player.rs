@@ -98,7 +98,12 @@ pub struct Embedded {
 }
 
 impl Embedded {
-    pub fn new(ctx: &egui::Context, gpa: Arc<GetProcFn>, db_path: PathBuf, mpv_args: &[String]) -> Result<Self, String> {
+    pub fn new(
+        ctx: &egui::Context,
+        gpa: Arc<GetProcFn>,
+        db_path: PathBuf,
+        mpv_args: &[String],
+    ) -> Result<Self, String> {
         let mut opts: Vec<(String, String)> = vec![
             // The user's mpv.conf (subtitle/audio language, hwdec, profiles…)
             // applies; their scripts don't (they'd draw their own OSC).
@@ -569,7 +574,8 @@ impl Video {
         unsafe {
             // egui renders into whatever framebuffer is bound (the window's, or
             // an offscreen one for screenshots); put it back afterwards.
-            let prev = NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32).map(glow::NativeFramebuffer);
+            let prev = NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
+                .map(glow::NativeFramebuffer);
             let resized = self.target.as_ref().is_none_or(|t| (t.w, t.h) != (w, h));
             if resized {
                 self.resize(gl, w, h);

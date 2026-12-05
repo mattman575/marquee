@@ -199,13 +199,24 @@ fn run_fix(db_path: &std::path::Path, cfg: &Config, rest: &[String]) -> Result<(
         many => {
             let list: Vec<String> = many
                 .iter()
-                .map(|i| format!("  {}{}  ({}{})", i.title, year(i.year), i.match_state, i.tmdb_id.map(|t| format!(", tmdb:{t}")).unwrap_or_default()))
+                .map(|i| {
+                    format!(
+                        "  {}{}  ({}{})",
+                        i.title,
+                        year(i.year),
+                        i.match_state,
+                        i.tmdb_id.map(|t| format!(", tmdb:{t}")).unwrap_or_default()
+                    )
+                })
                 .collect();
             bail!("'{title}' matches {} {kind}s — be more specific:\n{}", many.len(), list.join("\n"));
         }
     };
     let ctx = Ctx::from_config(cfg)?;
-    let current = item.tmdb_id.map(|t| format!(" [currently tmdb:{t}, {}]", item.match_state)).unwrap_or_else(|| format!(" [{}]", item.match_state));
+    let current = item
+        .tmdb_id
+        .map(|t| format!(" [currently tmdb:{t}, {}]", item.match_state))
+        .unwrap_or_else(|| format!(" [{}]", item.match_state));
 
     if let Some(tmdb_id) = tmdb {
         let fix = async {
@@ -261,7 +272,8 @@ fn run_watch(db_path: &std::path::Path, cfg: &Config, cfg_path: &std::path::Path
         let what = if ch.overflow { "many changes".to_owned() } else { format!("{} change(s)", ch.events) };
         let first = ch.paths.first().map(|p| format!(", e.g. {}", p.display())).unwrap_or_default();
         println!("\n— {what}{first}");
-        let result = run_scan(&mut conn, &c, &p).and_then(|()| if has_key { run_match(&mut conn, &c, false) } else { Ok(()) });
+        let result =
+            run_scan(&mut conn, &c, &p).and_then(|()| if has_key { run_match(&mut conn, &c, false) } else { Ok(()) });
         if let Err(e) = result {
             eprintln!("error: {e:#}");
         }
@@ -355,7 +367,8 @@ fn run() -> Result<()> {
         "fix" => run_fix(&db_path, &cfg, &args.rest)?,
         "play" => {
             let from_start = args.rest.iter().any(|a| a == "--from-start");
-            let query = args.rest.iter().find(|a| !a.starts_with("--")).context("play needs a file path or movie title")?;
+            let query =
+                args.rest.iter().find(|a| !a.starts_with("--")).context("play needs a file path or movie title")?;
             let conn = db::open(&db_path)?;
             let item = watch::find_playable(&conn, query)?
                 .with_context(|| format!("nothing in the library matches '{query}'"))?;

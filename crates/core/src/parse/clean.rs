@@ -5,8 +5,7 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 static ID_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[\[{(]\s*(tmdbid|tmdb|imdbid|imdb|tvdbid|tvdb)\s*[-=: ]\s*([a-z0-9]+)\s*[\]})]")
-        .unwrap()
+    Regex::new(r"(?i)[\[{(]\s*(tmdbid|tmdb|imdbid|imdb|tvdbid|tvdb)\s*[-=: ]\s*([a-z0-9]+)\s*[\]})]").unwrap()
 });
 static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap());
 static PAREN_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)").unwrap());
@@ -15,19 +14,70 @@ static SEASON_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^s\d{1,4}(e\d+.*)?$|^\d{1,2}x\d{2,3}$").unwrap());
 
 const JUNK: &[&str] = &[
-    "4k", "uhd", "hdr", "hdr10", "hdr10+", "dv", "dovi", "sdr", "bluray", "blu-ray", "bdrip",
-    "brrip", "bdremux", "remux", "webrip", "web-dl", "webdl", "web-rip", "hdtv", "hdtvrip", "hdrip",
-    "dvdrip", "dvdscr", "dvd5", "dvd9", "xvid", "divx", "hevc", "avc", "10bit", "8bit", "aac",
-    "ac3", "eac3", "dts", "dts-hd", "truehd", "atmos", "flac", "mp3", "proper", "repack", "internal",
-    "limited", "unrated", "extended", "remastered", "imax", "multi", "subbed", "dubbed", "nf",
-    "amzn", "dsnp", "hmax", "atvp", "hulu", "pcok", "criterion",
+    "4k",
+    "uhd",
+    "hdr",
+    "hdr10",
+    "hdr10+",
+    "dv",
+    "dovi",
+    "sdr",
+    "bluray",
+    "blu-ray",
+    "bdrip",
+    "brrip",
+    "bdremux",
+    "remux",
+    "webrip",
+    "web-dl",
+    "webdl",
+    "web-rip",
+    "hdtv",
+    "hdtvrip",
+    "hdrip",
+    "dvdrip",
+    "dvdscr",
+    "dvd5",
+    "dvd9",
+    "xvid",
+    "divx",
+    "hevc",
+    "avc",
+    "10bit",
+    "8bit",
+    "aac",
+    "ac3",
+    "eac3",
+    "dts",
+    "dts-hd",
+    "truehd",
+    "atmos",
+    "flac",
+    "mp3",
+    "proper",
+    "repack",
+    "internal",
+    "limited",
+    "unrated",
+    "extended",
+    "remastered",
+    "imax",
+    "multi",
+    "subbed",
+    "dubbed",
+    "nf",
+    "amzn",
+    "dsnp",
+    "hmax",
+    "atvp",
+    "hulu",
+    "pcok",
+    "criterion",
 ];
 const JUNK_PREFIX: &[&str] = &["x26", "h26", "h.26", "ddp", "dd5", "dd2", "aac2", "aac5", "dts-"];
 
 fn is_junk(token: &str) -> bool {
-    let t = token
-        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '-'))
-        .to_ascii_lowercase();
+    let t = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '-')).to_ascii_lowercase();
     if t.is_empty() {
         return false;
     }
@@ -80,11 +130,7 @@ pub fn clean_title(raw: &str) -> (String, Option<u16>) {
     let s = BRACKETS.replace_all(&s, " ");
     let s = normalize_separators(&s);
 
-    if let Some(m) = PAREN_YEAR
-        .captures_iter(&s)
-        .filter(|c| as_year(&c[1]).is_some())
-        .last()
-    {
+    if let Some(m) = PAREN_YEAR.captures_iter(&s).filter(|c| as_year(&c[1]).is_some()).last() {
         let whole = m.get(0).unwrap();
         let year = as_year(&m[1]);
         let before = &s[..whole.start()];
@@ -99,12 +145,7 @@ pub fn clean_title(raw: &str) -> (String, Option<u16>) {
     }
 
     let tokens: Vec<&str> = s.split_whitespace().collect();
-    let end = tokens
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, t)| is_junk(t))
-        .map_or(tokens.len(), |(i, _)| i);
+    let end = tokens.iter().enumerate().skip(1).find(|(_, t)| is_junk(t)).map_or(tokens.len(), |(i, _)| i);
     let tokens = &tokens[..end];
 
     if let Some(i) = (1..tokens.len()).rev().find(|&i| as_year(tokens[i]).is_some()) {
@@ -118,12 +159,7 @@ pub fn cut_junk(raw: &str) -> String {
     let s = BRACKETS.replace_all(raw, " ");
     let s = normalize_separators(&s);
     let tokens: Vec<&str> = s.split_whitespace().collect();
-    let end = tokens
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, t)| is_junk(t))
-        .map_or(tokens.len(), |(i, _)| i);
+    let end = tokens.iter().enumerate().skip(1).find(|(_, t)| is_junk(t)).map_or(tokens.len(), |(i, _)| i);
     finish(&tokens[..end].join(" "))
 }
 
@@ -131,10 +167,7 @@ pub fn cut_junk(raw: &str) -> String {
 pub fn normalize(title: &str) -> String {
     let lower = title.to_lowercase().replace('&', " and ");
     let mut out = String::with_capacity(lower.len());
-    for word in lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-    {
+    for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
         if !out.is_empty() {
             out.push(' ');
         }

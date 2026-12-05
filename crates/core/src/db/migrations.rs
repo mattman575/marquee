@@ -12,6 +12,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("004_movie_info.sql"),
 ];
 
+/// Apply every migration newer than the DB's `user_version`.
 pub fn run(conn: &mut Connection) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current.max(0) as usize) {
@@ -23,6 +24,7 @@ pub fn run(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Schema version after all migrations.
 pub fn latest_version() -> i64 {
     MIGRATIONS.len() as i64
 }
