@@ -249,7 +249,7 @@ fn reader_main(
             },
             ToReader::AddLibrary { path, kind } => {
                 match config::add_library(&cfg_path, &path, kind) {
-                    Ok(()) => notify.send(FromBackend::Status(format!("Added {} — scanning…", path.display()))),
+                    Ok(_) => notify.send(FromBackend::Status(format!("Added {} — scanning…", path.display()))),
                     Err(e) => {
                         notify.send(FromBackend::FolderError(e.to_string()));
                         continue;

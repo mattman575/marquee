@@ -420,8 +420,13 @@ impl MarqueeApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(MARGIN - 8.0);
                 let sync = ui.add_enabled(!self.syncing, egui::Button::new("Sync"));
-                if ui.button("Folders").on_hover_text("Choose which folders marquee scans").clicked() {
+                if ui.button("Folders").on_hover_text("See and remove library folders").clicked() {
                     self.folders = Some(FoldersDialog::new(false));
+                }
+                let pick = egui::Button::new(RichText::new("Choose media folder…").strong().color(Color32::WHITE))
+                    .fill(ui.visuals().selection.bg_fill);
+                if ui.add(pick).on_hover_text("Pick the folder your movies and shows are in").clicked() {
+                    self.folders = Some(FoldersDialog::new(true));
                 }
                 let tip = format!("Scan folders and fetch metadata for new items\n{}", self.watching);
                 if sync.on_hover_text(tip.trim()).clicked() {
@@ -574,23 +579,27 @@ impl eframe::App for MarqueeApp {
                                 open = Some((self.tab, id));
                             }
                             if total == 0 {
-                                let no_folders = self.libraries.as_ref().is_some_and(Vec::is_empty);
+                                let libs = self.libraries.as_deref().unwrap_or_default();
+                                let missing: Vec<String> =
+                                    libs.iter().filter(|l| !l.path.is_dir()).map(|l| l.path.display().to_string()).collect();
                                 centered(ui, |ui| {
-                                    if no_folders {
+                                    if libs.is_empty() {
                                         ui.label(RichText::new("Welcome to marquee").size(22.0));
                                         ui.label(RichText::new("Choose the folder your movies and shows are in.").weak());
-                                        ui.add_space(10.0);
-                                        let b = egui::Button::new(RichText::new("Choose media folder…").size(16.0).strong().color(Color32::WHITE))
-                                            .fill(ui.visuals().selection.bg_fill)
-                                            .min_size(vec2(220.0, 38.0));
-                                        if ui.add(b).clicked() {
-                                            self.folders = Some(FoldersDialog::new(true));
-                                        }
                                     } else {
                                         ui.label(RichText::new("Nothing here yet").size(18.0));
-                                        ui.label(
-                                            RichText::new("No videos found in your library folders yet — scanning may still be running.").weak(),
-                                        );
+                                        if missing.is_empty() {
+                                            ui.label(RichText::new("No videos found in your library folders yet — scanning may still be running.").weak());
+                                        } else {
+                                            ui.label(RichText::new(format!("These library folders don't exist: {}", missing.join(", "))).weak());
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                    let b = egui::Button::new(RichText::new("Choose media folder…").size(16.0).strong().color(Color32::WHITE))
+                                        .fill(ui.visuals().selection.bg_fill)
+                                        .min_size(vec2(220.0, 38.0));
+                                    if ui.add(b).clicked() {
+                                        self.folders = Some(FoldersDialog::new(true));
                                     }
                                 });
                             } else if rows.is_empty() {

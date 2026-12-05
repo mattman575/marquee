@@ -212,11 +212,23 @@ fn read_or_starter(path: &Path) -> Result<String> {
 
 /// Add a library folder to the config file at `path`, keeping everything else
 /// (comments included) as it is. Refuses folders that are already a library,
-/// inside one, or contain one (files would belong to two libraries).
-pub fn add_library(path: &Path, folder: &Path, kind: LibraryKind) -> Result<()> {
+/// inside one, or contain one (files would belong to two libraries) — except
+/// configured folders that don't exist (e.g. the sample ones): those are
+/// replaced. Returns the folders that were replaced.
+pub fn add_library(path: &Path, folder: &Path, kind: LibraryKind) -> Result<Vec<PathBuf>> {
+    let folder = expand_tilde(folder);
+    let mut replaced = Vec::new();
+    if path.exists() {
+        let cfg = Config::parse(&std::fs::read_to_string(path)?)?;
+        for lib in cfg.libraries {
+            let overlaps = lib.path == folder || folder.starts_with(&lib.path) || lib.path.starts_with(&folder);
+            if overlaps && !lib.path.exists() && remove_library(path, &lib.path)? {
+                replaced.push(lib.path);
+            }
+        }
+    }
     let text = read_or_starter(path)?;
     let cfg = Config::parse(&text)?;
-    let folder = expand_tilde(folder);
     if !folder.is_absolute() {
         return Err(Error::Config(format!("{} is not an absolute path", folder.display())));
     }
@@ -249,7 +261,8 @@ pub fn add_library(path: &Path, folder: &Path, kind: LibraryKind) -> Result<()> 
     if check.libraries.len() != cfg.libraries.len() + 1 {
         return Err(Error::Config("could not add the folder to the config file; edit it by hand".into()));
     }
-    write_atomic(path, &new)
+    write_atomic(path, &new)?;
+    Ok(replaced)
 }
 
 /// Remove the `[[library]]` block for `folder` from the config file.
@@ -325,6 +338,14 @@ mod tests {
         for bad in [&movies, &inner, &dir, &dir.join("nope")] {
             assert!(add_library(&path, bad, LibraryKind::Mixed).is_err(), "{}", bad.display());
         }
+
+        // A configured folder that doesn't exist doesn't block its parent: it's replaced.
+        let ghost_parent = dir.join("Videos");
+        std::fs::create_dir_all(&ghost_parent).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}\n[[library]]\npath = {:?}\nkind = \"movies\"\n", ghost_parent.join("Gone"))).unwrap();
+        assert_eq!(add_library(&path, &ghost_parent, LibraryKind::Mixed).unwrap(), vec![ghost_parent.join("Gone")]);
+        assert!(remove_library(&path, &ghost_parent).unwrap());
 
         assert!(remove_library(&path, &movies).unwrap());
         assert!(!remove_library(&path, &movies).unwrap());

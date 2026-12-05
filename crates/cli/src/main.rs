@@ -317,7 +317,9 @@ fn run() -> Result<()> {
                 Some("mixed") => config::LibraryKind::Mixed,
                 Some(other) => bail!("unknown kind '{other}' (movies, tv or mixed)"),
             };
-            config::add_library(&cfg_path, &folder, kind)?;
+            for gone in config::add_library(&cfg_path, &folder, kind)? {
+                println!("replaced {} (doesn't exist)", gone.display());
+            }
             println!("added {} [{}] — run `marquee sync` to scan it", folder.display(), kind.as_str());
         }
         "remove" => {

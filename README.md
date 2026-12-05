@@ -96,7 +96,10 @@ crates/gui    `marquee-gui` (eframe/egui, glow renderer)
   are dropped), and GPU textures live in an LRU (300 entries; textures drawn this
   frame are never evicted).
 - `Esc` or mouse back button returns to the grid. Wayland app id: `marquee`.
-- **Folders** (top bar) lists library folders and adds new ones with a built-in
+- **Choose media folder…** (top bar, and on an empty library) opens the folder
+  browser; **Folders** lists library folders to remove them. Configured folders
+  that don't exist (like the samples) are replaced when you pick their parent.
+  The browser is built in
   folder browser (works on any compositor, no portal needed); "System dialog…"
   uses zenity/kdialog when installed. The kind (movies / TV / both) is guessed
   from the folder name. The watcher restarts on the new set and a sync runs.
