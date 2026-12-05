@@ -45,22 +45,10 @@ pub async fn search(ctx: &Ctx, shows: bool, query: &str, year: Option<u16>) -> R
     if let Some(id) = tmdb_ref(query) {
         let hit = if shows {
             let m = show_meta(t.tv(id).await.map_err(meta_err)?);
-            Hit {
-                tmdb_id: m.tmdb_id,
-                title: m.title,
-                original_title: m.original_title,
-                year: m.year,
-                overview: m.overview,
-            }
+            Hit { tmdb_id: id, title: m.title, original_title: m.original_title, year: m.year, overview: m.overview }
         } else {
             let m = movie_meta(t.movie(id).await.map_err(meta_err)?, &ctx.region);
-            Hit {
-                tmdb_id: m.tmdb_id,
-                title: m.title,
-                original_title: m.original_title,
-                year: m.year,
-                overview: m.overview,
-            }
+            Hit { tmdb_id: id, title: m.title, original_title: m.original_title, year: m.year, overview: m.overview }
         };
         return Ok(vec![hit]);
     }

@@ -54,6 +54,16 @@ pub fn still_stem(tmdb_id: u32, season: u32, episode: u32) -> String {
     format!("tv/{tmdb_id}_s{season}e{episode}_still")
 }
 
+/// Cache stem for art from a plugin metadata provider: `kind` = "movie" / "show",
+/// `role` = "poster", "fanart", "s1_poster", "s1e2_still". The provider name and
+/// id are reduced to `[A-Za-z0-9_-]` so they can't escape the cache folder.
+pub fn provider_stem(provider: &str, kind: &str, id: &str, role: &str) -> String {
+    let safe = |s: &str| -> String {
+        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(64).collect()
+    };
+    format!("p_{}/{kind}_{}_{role}", safe(provider), safe(id))
+}
+
 /// Local sidecar art is keyed by row id so it works for unmatched items too.
 pub fn local_stem(kind: &str, row_id: i64, role: &str) -> String {
     format!("local/{kind}_{row_id}_{role}")
@@ -61,6 +71,12 @@ pub fn local_stem(kind: &str, row_id: i64, role: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_stems_stay_in_the_cache() {
+        assert_eq!(super::provider_stem("anilist", "show", "21", "poster"), "p_anilist/show_21_poster");
+        assert_eq!(super::provider_stem("../x", "movie", "a/../../b", "fanart"), "p____x/movie_a_______b_fanart");
+    }
+
     use super::*;
 
     #[test]

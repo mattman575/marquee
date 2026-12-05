@@ -10,6 +10,28 @@ use crate::parse::clean::sort_key;
 
 // ---------------------------------------------------------------- jobs
 
+/// An item's id at a metadata provider other than TMDB (e.g. `anilist:21`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExternalRef {
+    /// Provider name (a plugin's provider name).
+    pub provider: String,
+    /// The item's id there.
+    pub id: String,
+}
+
+impl std::fmt::Display for ExternalRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.provider, self.id)
+    }
+}
+
+fn external_ref(provider: Option<String>, id: Option<String>) -> Option<ExternalRef> {
+    match (provider, id) {
+        (Some(provider), Some(id)) if provider != "tmdb" => Some(ExternalRef { provider, id }),
+        _ => None,
+    }
+}
+
 /// A movie that needs the network (see `pending_movies`).
 #[derive(Debug, Clone)]
 pub struct MovieJob {
@@ -31,6 +53,10 @@ pub struct MovieJob {
     pub matched: bool,
     /// Matched, but credits / certification / keywords were never fetched.
     pub needs_details: bool,
+    /// A present file of the movie (the largest), for providers that look at paths.
+    pub path: Option<String>,
+    /// Matched by a plugin provider: its id there.
+    pub source: Option<ExternalRef>,
 }
 
 /// A show that needs the network (see `pending_shows`).
@@ -54,6 +80,10 @@ pub struct ShowJob {
     pub fetch_details: bool,
     /// Local seasons to fetch, each with the episode numbers we have files for.
     pub seasons: Vec<(u32, Vec<u32>)>,
+    /// The show's folder (or one of its files), for providers that look at paths.
+    pub path: Option<String>,
+    /// Matched by a plugin provider: its id there.
+    pub source: Option<ExternalRef>,
 }
 
 /// Movies that need the network and have at least one present file: unmatched
@@ -63,7 +93,10 @@ pub struct ShowJob {
 pub fn pending_movies(conn: &Connection, retry_failed: bool, ratings: bool) -> Result<Vec<MovieJob>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path,
-                match_state IN ('matched', 'manual'), details_fetched_at IS NULL FROM movies m
+                match_state IN ('matched', 'manual'), details_fetched_at IS NULL,
+                (SELECT f.path FROM files f WHERE f.movie_id = m.id AND f.missing = 0 ORDER BY f.size DESC LIMIT 1),
+                m.source, (SELECT x.external_id FROM external_ids x WHERE x.item_kind = 'movie' AND x.item_id = m.id AND x.provider = m.source)
+         FROM movies m
          WHERE (match_state = 'unmatched' OR (?1 AND match_state = 'failed')
                 OR (match_state IN ('matched', 'manual') AND tmdb_id IS NOT NULL
                     AND (details_fetched_at IS NULL
@@ -82,6 +115,8 @@ pub fn pending_movies(conn: &Connection, retry_failed: bool, ratings: bool) -> R
             local_fanart: r.get(6)?,
             matched: r.get(7)?,
             needs_details: r.get(8)?,
+            path: r.get(9)?,
+            source: external_ref(r.get(10)?, r.get(11)?),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -119,17 +154,24 @@ fn show_job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShowJob> {
         local_fanart: r.get(6)?,
         fetch_details: true,
         seasons: Vec::new(),
+        path: r.get(7)?,
+        source: external_ref(r.get(8)?, r.get(9)?),
     })
 }
 
-const SHOW_COLS: &str = "id, title, year, tmdb_id, imdb_id, poster_path, fanart_path";
+const SHOW_COLS: &str = "id, title, year, tmdb_id, imdb_id, poster_path, fanart_path,
+    COALESCE(folder_path, (SELECT f.path FROM seasons se JOIN episodes e ON e.season_id = se.id
+                           JOIN file_episodes fe ON fe.episode_id = e.id JOIN files f ON f.id = fe.file_id
+                           WHERE se.show_id = sh.id AND f.missing = 0 LIMIT 1)),
+    source, (SELECT x.external_id FROM external_ids x WHERE x.item_kind = 'show' AND x.item_id = sh.id
+             AND x.provider = sh.source)";
 
 /// Unmatched shows (full match), plus matched shows with episodes that have no
 /// TMDB metadata yet (season fetch only).
 pub fn pending_shows(conn: &Connection, retry_failed: bool) -> Result<Vec<ShowJob>> {
     let mut jobs: Vec<ShowJob> = {
         let mut stmt = conn.prepare(&format!(
-            "SELECT {SHOW_COLS} FROM shows
+            "SELECT {SHOW_COLS} FROM shows sh
              WHERE match_state = 'unmatched' OR (?1 AND match_state = 'failed') ORDER BY sort_title"
         ))?;
         let rows = stmt.query_map([retry_failed], show_job_from_row)?;
@@ -142,7 +184,7 @@ pub fn pending_shows(conn: &Connection, retry_failed: bool) -> Result<Vec<ShowJo
 
     let mut stmt = conn.prepare(&format!(
         "SELECT {SHOW_COLS} FROM shows sh
-         WHERE match_state IN ('matched', 'manual') AND tmdb_id IS NOT NULL
+         WHERE match_state IN ('matched', 'manual') AND (tmdb_id IS NOT NULL OR source != 'tmdb')
            AND EXISTS (SELECT 1 FROM seasons se JOIN episodes e ON e.season_id = se.id
                        WHERE se.show_id = sh.id AND e.fetched_at IS NULL)
          ORDER BY sort_title"
@@ -162,8 +204,8 @@ pub fn pending_shows(conn: &Connection, retry_failed: bool) -> Result<Vec<ShowJo
 /// "Returning Series" / "In Production" / "Planned" / "Pilot").
 pub fn refreshable_shows(conn: &Connection, title_filter: Option<&str>, all: bool) -> Result<Vec<ShowJob>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SHOW_COLS} FROM shows
-         WHERE match_state IN ('matched', 'manual') AND tmdb_id IS NOT NULL
+        "SELECT {SHOW_COLS} FROM shows sh
+         WHERE match_state IN ('matched', 'manual') AND (tmdb_id IS NOT NULL OR source != 'tmdb')
            AND (?1 OR status IS NULL OR status IN ('Returning Series', 'In Production', 'Planned', 'Pilot'))
            AND (?2 IS NULL OR title LIKE '%' || ?2 || '%')
          ORDER BY sort_title"
@@ -181,7 +223,8 @@ pub fn refreshable_shows(conn: &Connection, title_filter: Option<&str>, all: boo
 pub fn movie_job(conn: &Connection, id: i64) -> Result<Option<MovieJob>> {
     Ok(conn
         .query_row(
-            "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path FROM movies WHERE id = ?1",
+            "SELECT id, title, year, tmdb_id, imdb_id, poster_path, fanart_path, (SELECT f.path FROM files f WHERE f.movie_id = m.id AND f.missing = 0 ORDER BY f.size DESC LIMIT 1), m.source, (SELECT x.external_id FROM external_ids x WHERE x.item_kind = 'movie' AND x.item_id = m.id AND x.provider = m.source)
+             FROM movies m WHERE id = ?1",
             [id],
             |r| {
                 Ok(MovieJob {
@@ -194,6 +237,8 @@ pub fn movie_job(conn: &Connection, id: i64) -> Result<Option<MovieJob>> {
                     local_fanart: r.get(6)?,
                     matched: false,
                     needs_details: true,
+                    path: r.get(7)?,
+                    source: external_ref(r.get(8)?, r.get(9)?),
                 })
             },
         )
@@ -202,8 +247,9 @@ pub fn movie_job(conn: &Connection, id: i64) -> Result<Option<MovieJob>> {
 
 /// Job for re-matching one show: details plus every local season.
 pub fn show_job(conn: &Connection, id: i64) -> Result<Option<ShowJob>> {
-    let job =
-        conn.query_row(&format!("SELECT {SHOW_COLS} FROM shows WHERE id = ?1"), [id], show_job_from_row).optional()?;
+    let job = conn
+        .query_row(&format!("SELECT {SHOW_COLS} FROM shows sh WHERE id = ?1"), [id], show_job_from_row)
+        .optional()?;
     let Some(mut job) = job else { return Ok(None) };
     job.seasons = show_seasons(conn, id, false)?;
     Ok(Some(job))
@@ -253,11 +299,13 @@ pub fn find_items(conn: &Connection, shows: bool, query: &str) -> Result<Vec<Ite
 
 // ---------------------------------------------------------------- results
 
-/// Everything a TMDB (and OMDb) lookup gives for a movie.
+/// Everything a metadata lookup (TMDB, a plugin provider, OMDb) gives for a movie.
 #[derive(Debug, Clone, Default)]
 pub struct MovieMeta {
-    /// TMDB id, once known.
-    pub tmdb_id: u32,
+    /// TMDB id (None for an item only a plugin provider knows).
+    pub tmdb_id: Option<u32>,
+    /// Set when a plugin provider matched the item (its metadata wins).
+    pub source: Option<ExternalRef>,
     /// Display title.
     pub title: String,
     /// Title in the original language, when it differs.
@@ -314,11 +362,13 @@ pub struct MovieRatings {
     pub rated: Option<String>,
 }
 
-/// Everything a TMDB lookup gives for a show.
+/// Everything a metadata lookup (TMDB or a plugin provider) gives for a show.
 #[derive(Debug, Clone, Default)]
 pub struct ShowMeta {
-    /// TMDB id, once known.
-    pub tmdb_id: u32,
+    /// TMDB id (None for an item only a plugin provider knows).
+    pub tmdb_id: Option<u32>,
+    /// Set when a plugin provider matched the item (its metadata wins).
+    pub source: Option<ExternalRef>,
     /// Display title.
     pub title: String,
     /// Title in the original language, when it differs.
@@ -394,10 +444,7 @@ pub struct ArtCache {
 /// (two versions parsed differently), this row is merged into it.
 /// Returns the surviving row id.
 pub fn apply_movie_match(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCache) -> Result<i64> {
-    let other: Option<i64> = conn
-        .query_row("SELECT id FROM movies WHERE tmdb_id = ?1 AND id != ?2", params![m.tmdb_id, id], |r| r.get(0))
-        .optional()?;
-    let target = match other {
+    let target = match same_item(conn, "movie", id, m.tmdb_id, m.source.as_ref())? {
         Some(keep) => {
             merge_movie(conn, id, keep)?;
             keep
@@ -414,7 +461,7 @@ pub fn apply_movie_match(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCac
             match_state = CASE WHEN match_state = 'manual' THEN 'manual' ELSE 'matched' END,
             match_attempted_at = ?18, match_error = NULL,
             certification = ?19, directors = ?20, writers = ?21, studios = ?22, cast_list = ?23,
-            language = ?24, keywords = ?25, details_fetched_at = ?18
+            language = ?24, keywords = ?25, details_fetched_at = ?18, source = ?26
          WHERE id = ?1",
         params![
             target,
@@ -441,9 +488,11 @@ pub fn apply_movie_match(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCac
             m.studios,
             format_cast(&m.cast),
             m.language,
-            m.keywords
+            m.keywords,
+            m.source.as_ref().map_or("tmdb", |s| s.provider.as_str())
         ],
     )?;
+    set_external_ids(conn, "movie", target, m.tmdb_id, m.source.as_ref())?;
     if let Some(r) = &m.ratings {
         apply_movie_ratings(conn, target, r)?;
     }
@@ -495,10 +544,7 @@ pub fn apply_show_match(
 ) -> Result<i64> {
     let mut target = id;
     if let Some(m) = show {
-        let other: Option<i64> = conn
-            .query_row("SELECT id FROM shows WHERE tmdb_id = ?1 AND id != ?2", params![m.tmdb_id, id], |r| r.get(0))
-            .optional()?;
-        if let Some(keep) = other {
+        if let Some(keep) = same_item(conn, "show", id, m.tmdb_id, m.source.as_ref())? {
             merge_show(conn, id, keep)?;
             target = keep;
         }
@@ -509,7 +555,7 @@ pub fn apply_show_match(
                 imdb_id = COALESCE(?12, imdb_id), tmdb_poster = ?13, tmdb_fanart = ?14,
                 poster_cache = COALESCE(?15, poster_cache), fanart_cache = COALESCE(?16, fanart_cache),
                 match_state = CASE WHEN match_state = 'manual' THEN 'manual' ELSE 'matched' END,
-                match_attempted_at = ?17, match_error = NULL, last_refreshed = ?17
+                match_attempted_at = ?17, match_error = NULL, last_refreshed = ?17, source = ?18
              WHERE id = ?1",
             params![
                 target,
@@ -528,9 +574,11 @@ pub fn apply_show_match(
                 m.tmdb_fanart,
                 art.poster,
                 art.fanart,
-                now()
+                now(),
+                m.source.as_ref().map_or("tmdb", |s| s.provider.as_str())
             ],
         )?;
+        set_external_ids(conn, "show", target, m.tmdb_id, m.source.as_ref())?;
     }
 
     let mut upd_season = conn.prepare_cached(
@@ -576,6 +624,73 @@ pub fn apply_show_match(
     Ok(target)
 }
 
+/// Another row that is already this item: same TMDB id, or same plugin-provider id.
+fn same_item(
+    conn: &Connection,
+    kind: &str,
+    id: i64,
+    tmdb_id: Option<u32>,
+    source: Option<&ExternalRef>,
+) -> Result<Option<i64>> {
+    let table = if kind == "movie" { "movies" } else { "shows" };
+    if let Some(t) = tmdb_id
+        && let Some(other) = conn
+            .query_row(&format!("SELECT id FROM {table} WHERE tmdb_id = ?1 AND id != ?2"), params![t, id], |r| r.get(0))
+            .optional()?
+    {
+        return Ok(Some(other));
+    }
+    if let Some(s) = source {
+        return Ok(conn
+            .query_row(
+                "SELECT item_id FROM external_ids
+                 WHERE item_kind = ?1 AND provider = ?2 AND external_id = ?3 AND item_id != ?4",
+                params![kind, s.provider, s.id, id],
+                |r| r.get(0),
+            )
+            .optional()?);
+    }
+    Ok(None)
+}
+
+/// Record the TMDB id (mirrors the `tmdb_id` column) and the plugin-provider id.
+fn set_external_ids(
+    conn: &Connection,
+    kind: &str,
+    id: i64,
+    tmdb_id: Option<u32>,
+    source: Option<&ExternalRef>,
+) -> Result<()> {
+    let mut put = conn.prepare_cached(
+        "INSERT INTO external_ids (item_kind, item_id, provider, external_id) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (item_kind, item_id, provider) DO UPDATE SET external_id = excluded.external_id",
+    )?;
+    match tmdb_id {
+        Some(t) => {
+            put.execute(params![kind, id, "tmdb", t.to_string()])?;
+        }
+        None => {
+            conn.execute(
+                "DELETE FROM external_ids WHERE item_kind = ?1 AND item_id = ?2 AND provider = 'tmdb'",
+                params![kind, id],
+            )?;
+        }
+    }
+    if let Some(s) = source {
+        put.execute(params![kind, id, s.provider, s.id])?;
+    }
+    Ok(())
+}
+
+/// Every provider id of an item: `[("tmdb", "949"), ("anilist", "21")]`.
+pub fn external_ids(conn: &Connection, kind: &str, id: i64) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT provider, external_id FROM external_ids WHERE item_kind = ?1 AND item_id = ?2 ORDER BY provider",
+    )?;
+    let rows = stmt.query_map(params![kind, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // ---------------------------------------------------------------- manual fixes
 
 /// Replace a movie's match with a user-chosen one. Old TMDB data and art are
@@ -591,6 +706,7 @@ pub fn rematch_movie(conn: &Connection, id: i64, m: &MovieMeta, art: &ArtCache) 
          WHERE id = ?1",
         [id],
     )?;
+    conn.execute("DELETE FROM external_ids WHERE item_kind = 'movie' AND item_id = ?1", [id])?;
     let target = apply_movie_match(conn, id, m, art)?;
     conn.execute("UPDATE movies SET match_state = 'manual' WHERE id = ?1", [target])?;
     Ok(target)
@@ -612,6 +728,7 @@ pub fn rematch_show(
          WHERE id = ?1",
         [id],
     )?;
+    conn.execute("DELETE FROM external_ids WHERE item_kind = 'show' AND item_id = ?1", [id])?;
     conn.execute(
         "UPDATE seasons SET title = NULL, overview = NULL, air_date = NULL, tmdb_poster = NULL,
             poster_cache = NULL WHERE show_id = ?1",
@@ -633,6 +750,10 @@ pub fn rematch_show(
 /// Move files and watch state from movie `from` into `into`, then delete `from`.
 /// If both have watch state, `into`'s wins.
 pub fn merge_movie(conn: &Connection, from: i64, into: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE OR IGNORE external_ids SET item_id = ?2 WHERE item_kind = 'movie' AND item_id = ?1",
+        [from, into],
+    )?;
     conn.execute("UPDATE files SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
     conn.execute("UPDATE OR IGNORE playlist_items SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
     conn.execute(
@@ -655,6 +776,10 @@ pub fn merge_movie(conn: &Connection, from: i64, into: i64) -> Result<()> {
 
 /// Move every season/episode/file link/watch state of show `from` into `into`.
 pub fn merge_show(conn: &Connection, from: i64, into: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE OR IGNORE external_ids SET item_id = ?2 WHERE item_kind = 'show' AND item_id = ?1",
+        [from, into],
+    )?;
     let eps: Vec<(i64, u32, u32, Option<String>)> = conn
         .prepare(
             "SELECT e.id, se.season_number, e.episode_number, e.title
@@ -735,6 +860,36 @@ mod tests {
     }
 
     #[test]
+    fn external_ids_follow_matches_fixes_and_deletes() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let rec = |t: &str| MovieRecord { title: t.into(), year: Some(2001), ..Default::default() };
+        let id = queries::find_or_create_movie(&conn, &rec("Spirited Away")).unwrap();
+        let src = ExternalRef { provider: "anilist".into(), id: "199".into() };
+        let m = MovieMeta {
+            tmdb_id: Some(129),
+            source: Some(src.clone()),
+            title: "Spirited Away".into(),
+            ..Default::default()
+        };
+        apply_movie_match(&conn, id, &m, &ArtCache::default()).unwrap();
+        assert_eq!(
+            external_ids(&conn, "movie", id).unwrap(),
+            vec![("anilist".into(), "199".into()), ("tmdb".into(), "129".into())]
+        );
+        assert_eq!(movie_job(&conn, id).unwrap().unwrap().source, Some(src));
+
+        // A manual fix to a TMDB entry drops the plugin provider's id and source.
+        let fixed = MovieMeta { tmdb_id: Some(130), title: "Other".into(), ..Default::default() };
+        rematch_movie(&conn, id, &fixed, &ArtCache::default()).unwrap();
+        assert_eq!(external_ids(&conn, "movie", id).unwrap(), vec![("tmdb".into(), "130".into())]);
+        let source: String = conn.query_row("SELECT source FROM movies WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(source, "tmdb");
+
+        conn.execute("DELETE FROM movies WHERE id = ?1", [id]).unwrap();
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM external_ids"), 0);
+    }
+
+    #[test]
     fn movie_match_merges_duplicate_tmdb_rows() {
         let conn = crate::db::open_in_memory().unwrap();
         let a = queries::find_or_create_movie(
@@ -753,7 +908,7 @@ mod tests {
         conn.execute("INSERT INTO watch_state (movie_id, position_s) VALUES (?1, 42)", [b]).unwrap();
 
         assert_eq!(pending_movies(&conn, false, false).unwrap().len(), 2);
-        let meta = MovieMeta { tmdb_id: 807, title: "Se7en".into(), year: Some(1995), ..Default::default() };
+        let meta = MovieMeta { tmdb_id: Some(807), title: "Se7en".into(), year: Some(1995), ..Default::default() };
         assert_eq!(apply_movie_match(&conn, a, &meta, &ArtCache::default()).unwrap(), a);
         assert_eq!(apply_movie_match(&conn, b, &meta, &ArtCache::default()).unwrap(), a);
 
@@ -778,8 +933,12 @@ mod tests {
         queries::upsert_file(&conn, "/m/heat2.mkv", 1, 1, "/m", Some(dup)).unwrap();
 
         // Matched before credits existed: queued once for details, not re-matched.
-        let mut meta =
-            MovieMeta { tmdb_id: 949, title: "Heat".into(), imdb_id: Some("tt0113277".into()), ..Default::default() };
+        let mut meta = MovieMeta {
+            tmdb_id: Some(949),
+            title: "Heat".into(),
+            imdb_id: Some("tt0113277".into()),
+            ..Default::default()
+        };
         apply_movie_match(&conn, heat, &meta, &ArtCache::default()).unwrap();
         conn.execute("UPDATE movies SET details_fetched_at = NULL", []).unwrap();
         let jobs = pending_movies(&conn, false, false).unwrap();
@@ -844,12 +1003,16 @@ mod tests {
         )
         .unwrap();
         queries::upsert_file(&conn, "/m/heat.mkv", 1, 1, "/m", Some(id)).unwrap();
-        let wrong =
-            MovieMeta { tmdb_id: 1, title: "Heat (1986)".into(), tagline: Some("x".into()), ..Default::default() };
+        let wrong = MovieMeta {
+            tmdb_id: Some(1),
+            title: "Heat (1986)".into(),
+            tagline: Some("x".into()),
+            ..Default::default()
+        };
         let art = ArtCache { poster: Some("movie/1_poster".into()), fanart: None };
         apply_movie_match(&conn, id, &wrong, &art).unwrap();
 
-        let right = MovieMeta { tmdb_id: 949, title: "Heat".into(), year: Some(1995), ..Default::default() };
+        let right = MovieMeta { tmdb_id: Some(949), title: "Heat".into(), year: Some(1995), ..Default::default() };
         assert_eq!(rematch_movie(&conn, id, &right, &ArtCache::default()).unwrap(), id);
         let d = queries::movie_detail(&conn, id).unwrap().unwrap();
         assert_eq!((d.tmdb_id, d.match_state.as_str(), d.poster_cache, d.tagline), (Some(949), "manual", None, None));
@@ -880,14 +1043,14 @@ mod tests {
             queries::set_file_episodes(&conn, f, &[e]).unwrap();
         }
         let ep = |n: u32, t: &str| EpisodeMeta { number: n, title: Some(t.into()), ..Default::default() };
-        let uk = ShowMeta { tmdb_id: 2996, title: "The Office".into(), ..Default::default() };
+        let uk = ShowMeta { tmdb_id: Some(2996), title: "The Office".into(), ..Default::default() };
         let s_uk =
             SeasonMeta { number: 1, episodes: vec![ep(1, "Downsize"), ep(2, "Work Experience")], ..Default::default() };
         apply_show_match(&conn, show, Some(&uk), &ArtCache::default(), &[s_uk], &[1]).unwrap();
 
         let job = show_job(&conn, show).unwrap().unwrap();
         assert_eq!(job.seasons, vec![(1, vec![1, 2])]);
-        let us = ShowMeta { tmdb_id: 2316, title: "The Office".into(), year: Some(2005), ..Default::default() };
+        let us = ShowMeta { tmdb_id: Some(2316), title: "The Office".into(), year: Some(2005), ..Default::default() };
         let s_us = SeasonMeta { number: 1, episodes: vec![ep(1, "Pilot")], ..Default::default() };
         rematch_show(&conn, show, &us, &ArtCache::default(), &[s_us], &[1]).unwrap();
         let d = queries::show_detail(&conn, show).unwrap().unwrap();
@@ -934,7 +1097,7 @@ mod tests {
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs.iter().find(|j| j.id == a).unwrap().seasons, vec![(1, vec![1, 2])]);
 
-        let meta = ShowMeta { tmdb_id: 2316, title: "The Office".into(), ..Default::default() };
+        let meta = ShowMeta { tmdb_id: Some(2316), title: "The Office".into(), ..Default::default() };
         let s1 = SeasonMeta {
             number: 1,
             episodes: vec![EpisodeMeta { number: 1, title: Some("Pilot".into()), ..Default::default() }],

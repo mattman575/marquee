@@ -23,6 +23,8 @@ pub enum TmdbError {
     Http(u16),
     Network(String),
     Decode(String),
+    /// A plugin metadata provider failed (the item is retried next run).
+    Provider(String),
 }
 
 impl fmt::Display for TmdbError {
@@ -33,6 +35,7 @@ impl fmt::Display for TmdbError {
             TmdbError::Http(s) => write!(f, "TMDB HTTP {s}"),
             TmdbError::Network(e) => write!(f, "network error: {e}"),
             TmdbError::Decode(e) => write!(f, "unexpected TMDB response: {e}"),
+            TmdbError::Provider(e) => write!(f, "{e}"),
         }
     }
 }

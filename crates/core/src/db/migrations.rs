@@ -10,6 +10,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("002_metadata.sql"),
     include_str!("003_meta.sql"),
     include_str!("004_movie_info.sql"),
+    include_str!("005_external_ids.sql"),
 ];
 
 /// Apply every migration newer than the DB's `user_version`.

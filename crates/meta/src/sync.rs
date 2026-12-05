@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use marquee_core::config::Config;
 use marquee_core::db::matching::{
-    self, ArtCache, EpisodeMeta, MovieJob, MovieMeta, MovieRatings, SeasonMeta, ShowJob, ShowMeta,
+    self, ArtCache, EpisodeMeta, ExternalRef, MovieJob, MovieMeta, MovieRatings, SeasonMeta, ShowJob, ShowMeta,
 };
 use marquee_core::images::{
-    FANART_WIDTHS, POSTER_WIDTHS, SEASON_POSTER_WIDTHS, STILL_WIDTHS, local_stem, movie_stem, season_stem, show_stem,
-    still_stem,
+    FANART_WIDTHS, POSTER_WIDTHS, SEASON_POSTER_WIDTHS, STILL_WIDTHS, local_stem, movie_stem, provider_stem,
+    season_stem, show_stem, still_stem,
 };
 use marquee_core::rusqlite::Connection;
 use marquee_core::{Error, Result};
@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 
 use crate::art;
 use crate::omdb::Omdb;
+use crate::provider::{self, Details, ItemKind, MetadataProvider, Query};
 use crate::score::{Candidate, pick};
 use crate::tmdb::{MovieDetails, SeasonDetails, Tmdb, TmdbError, TvDetails, non_empty, year_of};
 use marquee_core::model::CastMember;
@@ -34,10 +35,18 @@ pub struct Ctx {
     pub omdb: Option<Omdb>,
     /// Country for age ratings ("US" from "en-US").
     pub region: String,
+    /// Plugin metadata providers, highest priority first.
+    pub providers: Vec<Arc<dyn MetadataProvider>>,
 }
 
 impl Ctx {
     pub fn from_config(cfg: &Config) -> Result<Arc<Self>> {
+        Self::with_providers(cfg, Vec::new())
+    }
+
+    /// Like `from_config`, with plugin metadata providers (any order).
+    pub fn with_providers(cfg: &Config, mut providers: Vec<Arc<dyn MetadataProvider>>) -> Result<Arc<Self>> {
+        providers.sort_by_key(|p| std::cmp::Reverse(p.priority()));
         let key = cfg
             .tmdb_api_key
             .as_deref()
@@ -53,14 +62,21 @@ impl Ctx {
             download_stills: cfg.download_stills,
             omdb,
             region: region_of(&cfg.language),
+            providers,
         }))
+    }
+
+    /// A provider by name.
+    pub fn provider(&self, name: &str) -> Option<&Arc<dyn MetadataProvider>> {
+        self.providers.iter().find(|p| p.name() == name)
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Matched {
-        tmdb_id: u32,
+        /// Where the match came from: "tmdb 949", "anilist 21".
+        id: String,
         title: String,
         year: Option<u16>,
     },
@@ -218,7 +234,11 @@ fn flush(
                     Outcome::Updated { episodes: 0 }
                 } else {
                     summary.matched += 1;
-                    Outcome::Matched { tmdb_id: meta.tmdb_id, title: meta.title, year: meta.year }
+                    Outcome::Matched {
+                        id: match_label(meta.tmdb_id, meta.source.as_ref()),
+                        title: meta.title,
+                        year: meta.year,
+                    }
                 };
                 on_event(&Event::Movie { title: job.title, year: job.year, outcome });
             }
@@ -245,7 +265,7 @@ fn flush(
                 let outcome = match r.details {
                     Some(d) => {
                         summary.matched += 1;
-                        Outcome::Matched { tmdb_id: d.tmdb_id, title: d.title, year: d.year }
+                        Outcome::Matched { id: match_label(d.tmdb_id, d.source.as_ref()), title: d.title, year: d.year }
                     }
                     None => {
                         summary.updated += 1;
@@ -268,6 +288,14 @@ fn flush(
     Ok(())
 }
 
+fn match_label(tmdb_id: Option<u32>, source: Option<&ExternalRef>) -> String {
+    match (source, tmdb_id) {
+        (Some(s), _) => format!("{} {}", s.provider, s.id),
+        (None, Some(t)) => format!("tmdb {t}"),
+        (None, None) => "unknown".into(),
+    }
+}
+
 fn count_failure(summary: &mut Summary, e: TmdbError) -> Outcome {
     if matches!(e, TmdbError::NotFound) {
         summary.not_found += 1;
@@ -285,10 +313,209 @@ async fn cache_remote(ctx: &Ctx, size: &str, remote: &str, stem: String, widths:
         return Some(stem);
     }
     let bytes = ctx.tmdb.image(size, remote).await.ok()?;
+    write_cached(ctx, bytes, stem, widths).await
+}
+
+async fn write_cached(ctx: &Ctx, bytes: Vec<u8>, stem: String, widths: &'static [u32]) -> Option<String> {
     let dir = ctx.images_dir.clone();
     let s = stem.clone();
     let ok = tokio::task::spawn_blocking(move || art::write_variants(&bytes, &dir, &s, widths)).await;
     matches!(ok, Ok(Ok(()))).then_some(stem)
+}
+
+/// Download a provider's image URL (through the provider, which enforces its own
+/// network permissions) into the cache.
+async fn cache_provider(
+    ctx: &Ctx,
+    p: &Arc<dyn MetadataProvider>,
+    url: &str,
+    stem: String,
+    widths: &'static [u32],
+) -> Option<String> {
+    if art::all_cached(&ctx.images_dir, &stem, widths) {
+        return Some(stem);
+    }
+    let (p, url) = (Arc::clone(p), url.to_owned());
+    let bytes = tokio::task::spawn_blocking(move || p.image(&url)).await.ok()?.ok()?;
+    write_cached(ctx, bytes, stem, widths).await
+}
+
+// ---------------------------------------------------------------- plugin providers
+
+type Found = (Arc<dyn MetadataProvider>, provider::Candidate, Details);
+
+/// Ask the providers that run before TMDB (`before_tmdb`) or after it, in priority
+/// order; the first confident candidate wins. Provider errors are the plugin host's
+/// to report: here they just mean "try the next one".
+async fn ask_providers(ctx: &Ctx, q: &Query, before_tmdb: bool) -> Option<Found> {
+    for p in ctx.providers.iter().filter(|p| p.handles(q.kind) && (p.priority() > 0) == before_tmdb) {
+        let (p2, q2) = (Arc::clone(p), q.clone());
+        let Ok(Ok(cands)) = tokio::task::spawn_blocking(move || p2.search(&q2)).await else { continue };
+        let Some(c) = provider::best(&cands).cloned() else { continue };
+        if let Ok(Ok(d)) = provider_details(p, q.kind, &c.id).await {
+            return Some((Arc::clone(p), c, d));
+        }
+    }
+    None
+}
+
+async fn provider_details(
+    p: &Arc<dyn MetadataProvider>,
+    kind: ItemKind,
+    id: &str,
+) -> std::result::Result<std::result::Result<Details, provider::ProviderError>, tokio::task::JoinError> {
+    let (p, id) = (Arc::clone(p), id.to_owned());
+    tokio::task::spawn_blocking(move || p.details(kind, &id)).await
+}
+
+fn joined(v: &[String]) -> Option<String> {
+    let v: Vec<&str> = v.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    (!v.is_empty()).then(|| v.join(", "))
+}
+
+/// Provider fields win; TMDB (if any) fills the rest.
+fn overlay_movie(m: &mut MovieMeta, d: &Details, c: &provider::Candidate) {
+    let set = |slot: &mut Option<String>, v: &Option<String>| {
+        if let Some(v) = v.as_ref().filter(|v| !v.trim().is_empty()) {
+            *slot = Some(v.clone());
+        }
+    };
+    match d.title.as_ref().filter(|t| !t.trim().is_empty()) {
+        Some(t) => m.title = t.clone(),
+        None if m.title.is_empty() => m.title = c.title.clone(),
+        None => {}
+    }
+    m.year = d.year.or(c.year).or(m.year);
+    set(&mut m.original_title, &d.original_title);
+    set(&mut m.overview, &d.overview);
+    set(&mut m.tagline, &d.tagline);
+    set(&mut m.certification, &d.certification);
+    set(&mut m.release_date, &d.release_date);
+    set(&mut m.imdb_id, &d.imdb_id);
+    if let Some(g) = joined(&d.genres) {
+        m.genres = Some(g);
+    }
+    if let Some(t) = joined(&d.tags) {
+        m.keywords = Some(t);
+    }
+    m.rating = d.rating.filter(|r| *r > 0.0).or(m.rating);
+    m.runtime_min = d.runtime_min.filter(|r| *r > 0).or(m.runtime_min);
+    m.tmdb_id = m.tmdb_id.or(d.tmdb_id);
+}
+
+fn overlay_show(m: &mut ShowMeta, d: &Details, fallback_title: &str) {
+    let set = |slot: &mut Option<String>, v: &Option<String>| {
+        if let Some(v) = v.as_ref().filter(|v| !v.trim().is_empty()) {
+            *slot = Some(v.clone());
+        }
+    };
+    match d.title.as_ref().filter(|t| !t.trim().is_empty()) {
+        Some(t) => m.title = t.clone(),
+        None if m.title.is_empty() => m.title = fallback_title.to_owned(),
+        None => {}
+    }
+    m.year = d.year.or(m.year);
+    set(&mut m.original_title, &d.original_title);
+    set(&mut m.overview, &d.overview);
+    set(&mut m.status, &d.status);
+    set(&mut m.first_air_date, &d.release_date);
+    set(&mut m.imdb_id, &d.imdb_id);
+    if let Some(g) = joined(&d.genres) {
+        m.genres = Some(g);
+    }
+    m.rating = d.rating.filter(|r| *r > 0.0).or(m.rating);
+    m.tmdb_id = m.tmdb_id.or(d.tmdb_id);
+}
+
+/// Poster/fanart for a provider match: local sidecars, then the provider's URLs,
+/// then TMDB's.
+#[allow(clippy::too_many_arguments)]
+async fn provider_item_art(
+    ctx: &Ctx,
+    p: &Arc<dyn MetadataProvider>,
+    kind: &str,
+    ext_id: &str,
+    row_id: i64,
+    local: (Option<&str>, Option<&str>),
+    urls: (Option<&str>, Option<&str>),
+    tmdb: Option<(String, String)>,
+    tmdb_paths: (Option<&str>, Option<&str>),
+) -> ArtCache {
+    let mut art = item_art(ctx, kind, row_id, local, None, (None, None)).await;
+    if art.poster.is_none()
+        && let Some(u) = urls.0
+    {
+        art.poster = cache_provider(ctx, p, u, provider_stem(p.name(), kind, ext_id, "poster"), POSTER_WIDTHS).await;
+    }
+    if art.fanart.is_none()
+        && let Some(u) = urls.1
+    {
+        art.fanart = cache_provider(ctx, p, u, provider_stem(p.name(), kind, ext_id, "fanart"), FANART_WIDTHS).await;
+    }
+    if (art.poster.is_none() || art.fanart.is_none())
+        && let Some((ps, fs)) = tmdb
+    {
+        if art.poster.is_none()
+            && let Some(path) = tmdb_paths.0
+        {
+            art.poster = cache_remote(ctx, "w780", path, ps, POSTER_WIDTHS).await;
+        }
+        if art.fanart.is_none()
+            && let Some(path) = tmdb_paths.1
+        {
+            art.fanart = cache_remote(ctx, "w1280", path, fs, FANART_WIDTHS).await;
+        }
+    }
+    art
+}
+
+async fn provider_movie(ctx: Arc<Ctx>, job: MovieJob, (p, c, d): Found) -> Done {
+    let mut meta = match d.tmdb_id {
+        Some(t) => match ctx.tmdb.movie(t).await {
+            Ok(md) => movie_meta(md, &ctx.region),
+            Err(TmdbError::Unauthorized) => return Done::Movie(job, ArtCache::default(), Err(TmdbError::Unauthorized)),
+            Err(_) => MovieMeta::default(),
+        },
+        None => MovieMeta::default(),
+    };
+    overlay_movie(&mut meta, &d, &c);
+    meta.source = Some(ExternalRef { provider: p.name().to_owned(), id: c.id.clone() });
+    if let (Some(omdb), Some(imdb)) = (&ctx.omdb, meta.imdb_id.as_deref().or(job.imdb_id.as_deref())) {
+        meta.ratings = omdb.ratings(imdb).await.ok();
+    }
+    let art = provider_item_art(
+        &ctx,
+        &p,
+        "movie",
+        &c.id,
+        job.id,
+        (job.local_poster.as_deref(), job.local_fanart.as_deref()),
+        (d.poster_url.as_deref(), d.fanart_url.as_deref()),
+        meta.tmdb_id.map(|t| (movie_stem(t, "poster"), movie_stem(t, "fanart"))),
+        (meta.tmdb_poster.as_deref(), meta.tmdb_fanart.as_deref()),
+    )
+    .await;
+    Done::Movie(job, art, Ok(meta))
+}
+
+fn movie_query(job: &MovieJob) -> Query {
+    Query {
+        kind: ItemKind::Movie,
+        title: job.title.clone(),
+        year: job.year,
+        path: job.path.clone(),
+        imdb_id: job.imdb_id.clone(),
+    }
+}
+
+fn show_query(job: &ShowJob) -> Query {
+    Query {
+        kind: ItemKind::Show,
+        title: job.title.clone(),
+        year: job.year,
+        path: job.path.clone(),
+        imdb_id: job.imdb_id.clone(),
+    }
 }
 
 async fn cache_local(ctx: &Ctx, path: &str, stem: String, widths: &'static [u32]) -> Option<String> {
@@ -455,7 +682,8 @@ pub(crate) fn movie_meta(d: MovieDetails, region: &str) -> MovieMeta {
         language,
         keywords: d.keywords.as_ref().and_then(|k| names(k.keywords.iter().map(|k| k.name.as_str()), 30)),
         ratings: None,
-        tmdb_id: d.id,
+        source: None,
+        tmdb_id: Some(d.id),
         year: year_of(d.release_date.as_deref()),
         original_title: non_empty(d.original_title).filter(|o| *o != d.title),
         title: d.title,
@@ -482,6 +710,13 @@ pub(crate) async fn movie_task(ctx: Arc<Ctx>, job: MovieJob) -> Done {
         };
         return Done::Ratings(job, result);
     }
+    let unmatched = !job.matched && job.tmdb_id.is_none();
+    if unmatched
+        && !ctx.providers.is_empty()
+        && let Some(found) = ask_providers(&ctx, &movie_query(&job), true).await
+    {
+        return provider_movie(ctx, job, found).await;
+    }
     let result = async {
         let id = resolve_movie(&ctx.tmdb, &job).await?;
         let mut meta = movie_meta(ctx.tmdb.movie(id).await?, &ctx.region);
@@ -492,9 +727,15 @@ pub(crate) async fn movie_task(ctx: Arc<Ctx>, job: MovieJob) -> Done {
         Ok(meta)
     }
     .await;
+    if unmatched
+        && matches!(result, Err(TmdbError::NotFound))
+        && let Some(found) = ask_providers(&ctx, &movie_query(&job), false).await
+    {
+        return provider_movie(ctx, job, found).await;
+    }
     let (remote, paths) = match &result {
         Ok(m) => (
-            Some((movie_stem(m.tmdb_id, "poster"), movie_stem(m.tmdb_id, "fanart"))),
+            m.tmdb_id.map(|t| (movie_stem(t, "poster"), movie_stem(t, "fanart"))),
             (m.tmdb_poster.as_deref(), m.tmdb_fanart.as_deref()),
         ),
         Err(_) => (None, (None, None)),
@@ -542,7 +783,8 @@ async fn resolve_show(tmdb: &Tmdb, job: &ShowJob) -> std::result::Result<u32, Tm
 pub(crate) fn show_meta(d: TvDetails) -> ShowMeta {
     let genres = d.genres.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ");
     ShowMeta {
-        tmdb_id: d.id,
+        tmdb_id: Some(d.id),
+        source: None,
         year: year_of(d.first_air_date.as_deref()),
         original_title: non_empty(d.original_name).filter(|o| *o != d.name),
         title: d.name,
@@ -582,60 +824,179 @@ fn season_meta(d: SeasonDetails, owned: &[u32]) -> SeasonMeta {
     }
 }
 
+/// Seasons from a provider, keeping only the episodes we have files for.
+async fn provider_seasons(
+    ctx: &Ctx,
+    p: &Arc<dyn MetadataProvider>,
+    ext_id: &str,
+    d: &Details,
+    job: &ShowJob,
+) -> (Vec<SeasonMeta>, Vec<u32>) {
+    let mut seasons = Vec::new();
+    let mut fetched = Vec::new();
+    for (n, owned) in &job.seasons {
+        fetched.push(*n);
+        let Some(sd) = d.seasons.iter().find(|s| s.number == *n) else { continue };
+        let mut s = SeasonMeta {
+            number: *n,
+            title: sd.title.clone(),
+            overview: sd.overview.clone(),
+            air_date: sd.air_date.clone(),
+            tmdb_poster: None,
+            poster_cache: None,
+            episodes: Vec::new(),
+        };
+        if let Some(u) = &sd.poster_url {
+            let stem = provider_stem(p.name(), "show", ext_id, &format!("s{n}_poster"));
+            s.poster_cache = cache_provider(ctx, p, u, stem, SEASON_POSTER_WIDTHS).await;
+        }
+        for e in sd.episodes.iter().filter(|e| owned.contains(&e.number)) {
+            let mut em = EpisodeMeta {
+                number: e.number,
+                title: e.title.clone(),
+                overview: e.overview.clone(),
+                air_date: e.air_date.clone(),
+                runtime_min: e.runtime_min.filter(|&r| r > 0),
+                tmdb_still: None,
+                still_cache: None,
+            };
+            if ctx.download_stills
+                && let Some(u) = &e.still_url
+            {
+                let stem = provider_stem(p.name(), "show", ext_id, &format!("s{n}e{}_still", e.number));
+                em.still_cache = cache_provider(ctx, p, u, stem, STILL_WIDTHS).await;
+            }
+            s.episodes.push(em);
+        }
+        seasons.push(s);
+    }
+    (seasons, fetched)
+}
+
+/// Seasons from TMDB (with season posters and, if enabled, episode stills).
+async fn tmdb_seasons(
+    ctx: &Arc<Ctx>,
+    tmdb_id: u32,
+    job: &ShowJob,
+) -> std::result::Result<(Vec<SeasonMeta>, Vec<u32>), TmdbError> {
+    let mut seasons = Vec::new();
+    let mut fetched = Vec::new();
+    for (n, owned) in &job.seasons {
+        match ctx.tmdb.season(tmdb_id, *n).await {
+            Ok(d) => {
+                let mut s = season_meta(d, owned);
+                if let Some(p) = s.tmdb_poster.as_deref() {
+                    s.poster_cache = cache_remote(ctx, "w500", p, season_stem(tmdb_id, *n), SEASON_POSTER_WIDTHS).await;
+                }
+                seasons.push(s);
+            }
+            Err(TmdbError::NotFound) => {} // season TMDB doesn't have; still mark fetched
+            Err(e) => return Err(e),
+        }
+        fetched.push(*n);
+    }
+
+    if ctx.download_stills {
+        let mut stills = JoinSet::new();
+        for (si, s) in seasons.iter().enumerate() {
+            for (ei, e) in s.episodes.iter().enumerate() {
+                if let Some(p) = e.tmdb_still.clone() {
+                    let ctx = Arc::clone(ctx);
+                    let stem = still_stem(tmdb_id, s.number, e.number);
+                    stills.spawn(async move { (si, ei, cache_remote(&ctx, "w300", &p, stem, STILL_WIDTHS).await) });
+                }
+            }
+        }
+        while let Some(Ok((si, ei, cache))) = stills.join_next().await {
+            seasons[si].episodes[ei].still_cache = cache;
+        }
+    }
+    Ok((seasons, fetched))
+}
+
 pub(crate) async fn show_task(ctx: Arc<Ctx>, job: ShowJob) -> Done {
     let mut art = ArtCache::default();
     let result = async {
-        let tmdb_id = resolve_show(&ctx.tmdb, &job).await?;
-        let details = match job.fetch_details {
-            true => Some(show_meta(ctx.tmdb.tv(tmdb_id).await?)),
-            false => None,
-        };
-        if job.fetch_details {
-            let paths = details.as_ref().map_or((None, None), |d| (d.tmdb_poster.as_deref(), d.tmdb_fanart.as_deref()));
-            art = item_art(
-                &ctx,
-                "show",
-                job.id,
-                (job.local_poster.as_deref(), job.local_fanart.as_deref()),
-                Some((show_stem(tmdb_id, "poster"), show_stem(tmdb_id, "fanart"))),
-                paths,
-            )
-            .await;
+        // A plugin provider: the one that matched the show before, or a fresh match.
+        let mut via: Option<(Arc<dyn MetadataProvider>, String, Details)> = None;
+        let fresh = job.fetch_details && job.tmdb_id.is_none() && job.source.is_none();
+        if let Some(src) = &job.source {
+            match ctx.provider(&src.provider) {
+                Some(p) => match provider_details(p, ItemKind::Show, &src.id).await {
+                    Ok(Ok(d)) => via = Some((Arc::clone(p), src.id.clone(), d)),
+                    Ok(Err(e)) => return Err(TmdbError::Provider(format!("{}: {e}", src.provider))),
+                    Err(e) => return Err(TmdbError::Provider(format!("{}: {e}", src.provider))),
+                },
+                None if job.tmdb_id.is_none() => {
+                    return Err(TmdbError::Provider(format!("metadata provider '{}' is not loaded", src.provider)));
+                }
+                None => {} // TMDB can still update the episodes; the provider's details stay
+            }
+        } else if fresh && !ctx.providers.is_empty() {
+            via = ask_providers(&ctx, &show_query(&job), true).await.map(|(p, c, d)| (p, c.id, d));
         }
 
-        let mut seasons = Vec::new();
-        let mut fetched = Vec::new();
-        for (n, owned) in &job.seasons {
-            match ctx.tmdb.season(tmdb_id, *n).await {
-                Ok(d) => {
-                    let mut s = season_meta(d, owned);
-                    if let Some(p) = s.tmdb_poster.as_deref() {
-                        s.poster_cache =
-                            cache_remote(&ctx, "w500", p, season_stem(tmdb_id, *n), SEASON_POSTER_WIDTHS).await;
+        let tmdb_id = match &via {
+            Some((_, _, d)) => d.tmdb_id.or(job.tmdb_id),
+            None => match resolve_show(&ctx.tmdb, &job).await {
+                Ok(id) => Some(id),
+                Err(TmdbError::NotFound) if fresh => {
+                    via = ask_providers(&ctx, &show_query(&job), false).await.map(|(p, c, d)| (p, c.id, d));
+                    match &via {
+                        Some((_, _, d)) => d.tmdb_id,
+                        None => return Err(TmdbError::NotFound),
                     }
-                    seasons.push(s);
                 }
-                Err(TmdbError::NotFound) => {} // season TMDB doesn't have; still mark fetched
                 Err(e) => return Err(e),
-            }
-            fetched.push(*n);
-        }
+            },
+        };
+        // Matched by a provider that isn't loaded now: don't let TMDB overwrite its details.
+        let keep_details = job.source.is_some() && via.is_none();
 
-        if ctx.download_stills {
-            let mut stills = JoinSet::new();
-            for (si, s) in seasons.iter().enumerate() {
-                for (ei, e) in s.episodes.iter().enumerate() {
-                    if let Some(p) = e.tmdb_still.clone() {
-                        let ctx = Arc::clone(&ctx);
-                        let stem = still_stem(tmdb_id, s.number, e.number);
-                        stills.spawn(async move { (si, ei, cache_remote(&ctx, "w300", &p, stem, STILL_WIDTHS).await) });
-                    }
+        let mut details = None;
+        if job.fetch_details && !keep_details {
+            let mut m = match tmdb_id {
+                Some(t) => match ctx.tmdb.tv(t).await {
+                    Ok(d) => show_meta(d),
+                    Err(e) if via.is_none() || matches!(e, TmdbError::Unauthorized) => return Err(e),
+                    Err(_) => ShowMeta::default(),
+                },
+                None => ShowMeta::default(),
+            };
+            let local = (job.local_poster.as_deref(), job.local_fanart.as_deref());
+            let tmdb_stems = m.tmdb_id.map(|t| (show_stem(t, "poster"), show_stem(t, "fanart")));
+            match &via {
+                Some((p, ext_id, d)) => {
+                    overlay_show(&mut m, d, &job.title);
+                    m.source = Some(ExternalRef { provider: p.name().to_owned(), id: ext_id.clone() });
+                    let tmdb_stems = m.tmdb_id.map(|t| (show_stem(t, "poster"), show_stem(t, "fanart")));
+                    art = provider_item_art(
+                        &ctx,
+                        p,
+                        "show",
+                        ext_id,
+                        job.id,
+                        local,
+                        (d.poster_url.as_deref(), d.fanart_url.as_deref()),
+                        tmdb_stems,
+                        (m.tmdb_poster.as_deref(), m.tmdb_fanart.as_deref()),
+                    )
+                    .await;
+                }
+                None => {
+                    let paths = (m.tmdb_poster.as_deref(), m.tmdb_fanart.as_deref());
+                    art = item_art(&ctx, "show", job.id, local, tmdb_stems, paths).await;
                 }
             }
-            while let Some(Ok((si, ei, cache))) = stills.join_next().await {
-                seasons[si].episodes[ei].still_cache = cache;
-            }
+            details = Some(m);
         }
+
+        let (seasons, fetched) = match (&via, tmdb_id) {
+            (Some((p, ext_id, d)), _) if !d.seasons.is_empty() => provider_seasons(&ctx, p, ext_id, d, &job).await,
+            (_, Some(t)) => tmdb_seasons(&ctx, t, &job).await?,
+            // No episode source at all: mark them fetched so they don't ask again every run.
+            (_, None) => (Vec::new(), job.seasons.iter().map(|(n, _)| *n).collect()),
+        };
         Ok(ShowResult { details, seasons, fetched })
     }
     .await;

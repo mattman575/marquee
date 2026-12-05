@@ -98,8 +98,8 @@ fn print_event(e: &Event) {
     };
     let what = format!("{title}{}", year(y));
     match outcome {
-        Outcome::Matched { tmdb_id, title, year: matched_year } => {
-            println!("  ✓ {kind} {what} → {title}{} [tmdb {tmdb_id}]", year(*matched_year))
+        Outcome::Matched { id, title, year: matched_year } => {
+            println!("  ✓ {kind} {what} → {title}{} [{id}]", year(*matched_year))
         }
         Outcome::Updated { episodes } => println!("  ↻ {kind} {what}: {episodes} episode(s) updated"),
         Outcome::NotFound => println!("  ✗ {kind} {what}: no confident match (see `list unmatched`)"),
