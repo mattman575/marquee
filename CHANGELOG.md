@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-06
+
 ### Added
 - **Lua plugins** (M7, plugin API 1) — see [docs/scripting.md](docs/scripting.md):
   - `crates/scripting`: Lua 5.4 compiled in (mlua), one sandboxed state per plugin on

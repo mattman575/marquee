@@ -10,7 +10,7 @@ description = "marquee command-line tool: scan, match, list and play your local 
 [dependencies]
 anyhow = "1.0.105"
 marquee-core = { path = "../core" }
-marquee-meta = { version = "0.1.0", path = "../meta" }
+marquee-meta = { version = "0.2.0", path = "../meta" }
 marquee-scripting = { path = "../scripting", optional = true }
 
 [features]

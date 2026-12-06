@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "marquee"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "marquee-core",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "inotify",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "image",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-meta"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "image-webp",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-scripting"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "marquee-core",
  "marquee-meta",
