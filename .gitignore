@@ -12,6 +12,7 @@ config.toml
 .cache/
 cache/
 screenshots/
+!docs/screenshots/
 *.png.tmp
 
 # Editors / OS
