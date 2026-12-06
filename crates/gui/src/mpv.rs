@@ -88,6 +88,7 @@ const EVENT_SHUTDOWN: c_int = 1;
 const EVENT_START_FILE: c_int = 6;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
+const EVENT_SEEK: c_int = 20;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 pub const END_FILE_EOF: c_int = 0;
 pub const END_FILE_ERROR: c_int = 4;
@@ -184,10 +185,21 @@ pub enum Value {
 pub enum Event {
     None,
     Shutdown,
-    StartFile { entry: i64 },
-    EndFile { entry: i64, reason: c_int, error: c_int },
+    StartFile {
+        entry: i64,
+    },
+    EndFile {
+        entry: i64,
+        reason: c_int,
+        error: c_int,
+    },
     FileLoaded,
-    Property { id: u64, value: Value },
+    /// A seek started (the new position follows as a `time-pos` change).
+    Seek,
+    Property {
+        id: u64,
+        value: Value,
+    },
     Other,
 }
 
@@ -265,6 +277,7 @@ impl Mpv {
                 0 => Event::None,
                 EVENT_SHUTDOWN => Event::Shutdown,
                 EVENT_FILE_LOADED => Event::FileLoaded,
+                EVENT_SEEK => Event::Seek,
                 EVENT_START_FILE => Event::StartFile { entry: (*ev.data.cast::<RawStartFile>()).playlist_entry_id },
                 EVENT_END_FILE => {
                     let e = &*ev.data.cast::<RawEndFile>();

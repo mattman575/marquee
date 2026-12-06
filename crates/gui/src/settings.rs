@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, RichText, ScrollArea, vec2};
 use marquee_core::config::{self, Config, Library, PlayerMode};
 
 use crate::backend::SettingsInfo;
+use crate::plugins::{PluginRow, Plugins};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -16,12 +17,13 @@ pub enum Section {
     Metadata,
     Playback,
     Advanced,
+    Plugins,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] =
-        [Section::Library, Section::Metadata, Section::Playback, Section::Advanced, Section::About];
+    pub const ALL: [Section; 6] =
+        [Section::Library, Section::Metadata, Section::Playback, Section::Advanced, Section::Plugins, Section::About];
 
     fn label(self) -> &'static str {
         match self {
@@ -29,6 +31,7 @@ impl Section {
             Section::Metadata => "Metadata",
             Section::Playback => "Playback",
             Section::Advanced => "Advanced",
+            Section::Plugins => "Plugins",
             Section::About => "About",
         }
     }
@@ -219,6 +222,7 @@ impl SettingsDialog {
         ctx: &egui::Context,
         libraries: &[Library],
         counts: (usize, usize),
+        plugins: Option<&[PluginRow]>,
     ) -> Option<SettingsAction> {
         let mut action = None;
         let modal = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
@@ -264,6 +268,7 @@ impl SettingsDialog {
                                 Section::Metadata => self.metadata(ui),
                                 Section::Playback => self.playback(ui),
                                 Section::Advanced => self.advanced(ui),
+                                Section::Plugins => self.plugins(ui, plugins),
                                 Section::About => self.about(ui, counts),
                             };
                             if a.is_some() {
@@ -494,6 +499,59 @@ impl SettingsDialog {
             }
         });
         note(ui, "If you edit the file by hand while marquee is running, restart marquee to load it.");
+        None
+    }
+
+    fn plugins(&mut self, ui: &mut egui::Ui, rows: Option<&[PluginRow]>) -> Option<SettingsAction> {
+        if !Plugins::supported() {
+            note(ui, "This build of marquee has no plugin support.");
+            return None;
+        }
+        let dir = self.info.file.plugins_dir().map(|d| d.display().to_string()).unwrap_or_default();
+        heading(ui, "Lua plugins");
+        note(ui, format!("Each plugin is a folder in {dir} with plugin.toml and init.lua."));
+        match rows {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading plugins…");
+                });
+            }
+            Some([]) => {
+                ui.label("No plugins installed.");
+            }
+            Some(rows) => {
+                for row in rows {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&row.name).strong());
+                        ui.label(RichText::new(&row.version).weak());
+                        let color =
+                            if row.ok { Color32::from_rgb(120, 200, 130) } else { Color32::from_rgb(230, 170, 90) };
+                        ui.label(RichText::new(&row.status).color(color));
+                    });
+                    if !row.description.is_empty() {
+                        ui.label(&row.description);
+                    }
+                    if !row.registered.is_empty() {
+                        note(ui, &row.registered);
+                    }
+                }
+            }
+        }
+        heading(ui, "Managing plugins");
+        note(
+            ui,
+            "Approve and enable plugins from a terminal: `marquee plugins approve NAME` shows what a plugin asks \
+             for (network hosts, folders, library changes) before turning it on. `marquee plugins disable NAME` \
+             turns it off. Restart marquee after changes. Errors are logged to ~/.local/state/marquee/plugins.log.",
+        );
+        if let Ok(d) = self.info.file.plugins_dir()
+            && d.is_dir()
+            && ui.button("Open plugin folder").clicked()
+        {
+            open_path(&d);
+        }
         None
     }
 

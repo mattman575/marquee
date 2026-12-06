@@ -17,3 +17,9 @@ libc = "0.2.191"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 marquee-core = { path = "../core" }
 marquee-meta = { path = "../meta" }
+marquee-scripting = { path = "../scripting", optional = true }
+
+[features]
+default = ["scripting"]
+# Lua plugins (adds an embedded Lua 5.4; build with --no-default-features to leave it out).
+scripting = ["dep:marquee-scripting"]

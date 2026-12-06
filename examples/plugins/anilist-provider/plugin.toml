@@ -1,0 +1,9 @@
+name = "anilist-provider"
+version = "0.1.0"
+api_version = 1
+author = "marquee"
+description = "Show metadata from AniList for anime (shows in a folder named Anime)"
+homepage = "https://anilist.co"
+
+[permissions]
+network = ["graphql.anilist.co", "s4.anilist.co"]

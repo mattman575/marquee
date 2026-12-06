@@ -11,3 +11,9 @@ description = "marquee command-line tool: scan, match, list and play your local 
 anyhow = "1.0.105"
 marquee-core = { path = "../core" }
 marquee-meta = { version = "0.1.0", path = "../meta" }
+marquee-scripting = { path = "../scripting", optional = true }
+
+[features]
+default = ["scripting"]
+# Lua plugins (adds an embedded Lua 5.4; build with --no-default-features to leave it out).
+scripting = ["dep:marquee-scripting"]

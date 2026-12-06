@@ -1,7 +1,6 @@
 # Architecture
 
-marquee is a Cargo workspace of four crates (a fifth, `crates/scripting`, is
-planned — see [docs/scripting.md](docs/scripting.md)).
+marquee is a Cargo workspace of five crates.
 
 ```
 crates/core   marquee-core   no UI, no async: config, filename parser, scanner, SQLite store
@@ -9,12 +8,17 @@ crates/core   marquee-core   no UI, no async: config, filename parser, scanner, 
                              folder watcher, playback tracking, image-cache layout, quality
 crates/meta   marquee-meta   network: TMDB and OMDb clients, match scoring, image
                              download/resize, async orchestration (tokio, current-thread)
+crates/scripting  marquee-scripting  Lua 5.4 plugins (mlua, vendored): sandbox, plugin host
+                             thread, the `marquee` Lua API; implements core's `Hooks` and
+                             meta's `MetadataProvider`
 crates/cli    marquee        the `marquee` command-line tool
 crates/gui    marquee-gui    the desktop app (eframe/egui, glow renderer, embedded libmpv)
 ```
 
-Dependencies point one way: `cli`/`gui` → `meta` → `core`. `core` has no network
-code and no async runtime, so it is easy to test and to reuse.
+Dependencies point one way: `cli`/`gui` → `scripting` → `meta` → `core`. `core`
+has no network code and no async runtime, so it is easy to test and to reuse.
+`scripting` is a default feature of `cli` and `gui`; without it (or with no plugin
+enabled) the hooks are no-ops.
 
 ## The rules everything follows
 
@@ -68,9 +72,10 @@ code and no async runtime, so it is easy to test and to reuse.
 | `parse` | Filename/folder → `Parsed`. `tv.rs` (episodes, season folders, anime names), `movie.rs`, `clean.rs` (junk tokens, years, `[tmdbid-N]`). Pure; covered by `parse/tests.rs`. |
 | `scanner` | Walk libraries, diff against the DB, parse + ingest new/changed files, soft-delete vanished ones, one-time re-parse when `parse::VERSION` changes. |
 | `sidecar` | Kodi `.nfo` reading and local poster/fanart lookup (one directory listing per folder). |
-| `db` | `open` (WAL), `migrations`, `queries` (all SQL), `matching` (which rows need the network; writing results), `watch` (resume / watched). |
+| `db` | `open` (WAL), `migrations`, `queries` (all SQL), `matching` (which rows need the network; writing results), `watch` (resume / watched), `plugins` (what plugins may read and write, as JSON). |
 | `watcher` | inotify on every library folder; events are debounced (3 s quiet, ≤ 30 s) and turned into "sync now". |
-| `player` | External mpv over its JSON IPC socket; the `Tracker` shared with the embedded player decides "watched" and resume points. |
+| `player` | External mpv over its JSON IPC socket; the `Tracker` shared with the embedded player decides "watched" and resume points, and reports playback to the hooks. |
+| `hooks` | The `Hooks` trait plugins implement: events (scan, new items, playback, watched), parser overrides, the parser fingerprint. `NoHooks` is the default. |
 | `quality` | `ffprobe` output + release-name tokens → "4K · HDR10 · HEVC · Blu-ray · TrueHD Atmos 7.1". |
 | `images` | Image-cache paths and sizes. |
 
@@ -81,12 +86,28 @@ concurrency, retry with exponential backoff and `Retry-After`. `sync.rs` runs on
 task per item on a current-thread tokio runtime; only the driving task touches the
 `Connection`, and results are written in batches of 50 per transaction. `fix.rs`
 does manual re-matching (fetch everything first, then replace in one transaction).
+`provider.rs` is the `MetadataProvider` trait: plugin providers with priority > 0
+are asked before TMDB, the rest only when TMDB finds nothing; a provider's result
+can name a TMDB id so TMDB fills the gaps.
+
+### scripting
+
+One Lua state per plugin, all on one **plugin host thread** (`host.rs`). Other
+threads talk to it through a queue: requests (parser and provider calls, plugin
+commands) are answered before events, events never block whoever emits them (at
+most 10,000 queued; progress events are dropped first). `sandbox.rs` strips the
+standard library, forces text-only `load`, confines `require` to the plugin folder,
+caps memory at 64 MB and Lua time per call with an instruction hook (network waits
+don't count). `net.rs` is the HTTPS allowlist; `manifest.rs` reads `plugin.toml`
+and compares it with what the config approved. Three errors or one time-out turn a
+plugin off until restart.
 
 ### gui
 
 `app.rs` is pure presentation: every byte of data arrives over channels.
 `browse.rs` filters and sorts the loaded rows in memory (no DB round-trip per
-keystroke). `player.rs` drives libmpv's OpenGL render API (`dlopen`ed on first
+keystroke). `plugins.rs` wraps the plugin host (a stub without the `scripting`
+feature). `player.rs` drives libmpv's OpenGL render API (`dlopen`ed on first
 Play); `player_ui.rs` draws the controls.
 
 ## Threading model (GUI)
@@ -101,6 +122,8 @@ Play); `player_ui.rs` draws the controls.
  lookup thread             TMDB searches for the Fix-match dialog (no DB)
  watcher thread            inotify → "sync" requests to the sync thread
  image decode pool (≤4)    WebP → RGBA, handed to the UI as textures (LRU of 300)
+ plugin host thread        all plugin Lua (own connection); started by the reader thread,
+                           loads in the background; sync waits for it before scanning
  player thread             one per external mpv session (own connection for progress)
  libmpv                    its own threads; the embedded player saves progress
                            through its own connection
@@ -109,7 +132,8 @@ Play); `player_ui.rs` draws the controls.
 SQLite runs in WAL mode, so readers never wait for the sync thread's writes.
 Idle = no frames drawn: egui repaints only on input or a backend message.
 
-The CLI is single-threaded except for the tokio runtime used during `match`.
+The CLI is single-threaded except for the tokio runtime used during `match` and the
+plugin host thread (started only when a plugin is enabled and the command needs it).
 
 ## Database schema
 
@@ -127,7 +151,10 @@ migrations are never edited; new ones are appended.
 | `file_episodes` | Which episodes a file holds (a file can hold several: `S01E01-E02`; an episode can have several files). |
 | `watch_state` | Resume position, duration, watched flag, last played — keyed to the **movie or episode**, not the file, so replacing a file keeps progress. |
 | `playlists`, `playlist_items` | User playlists of movies, ordered by `position`. |
-| `meta` | Key/value library state, e.g. `parser_version:<root>` (which parser version last read every file under a library folder). |
+| `meta` | Key/value library state, e.g. `parser_version:<root>` (which parser version last read every file under a library folder) and `parser_plugins:<root>` (which plugin parsers did). |
+| `external_ids` | `(item_kind, item_id, provider, external_id)`: TMDB ids and plugin provider ids (`anilist 21`). `movies.source` / `shows.source` name the provider that matched the row. |
+| `user_tags` | Tags plugins put on movies, shows and episodes (separate from TMDB keywords). |
+| `plugin_storage` | Per-plugin key/value JSON (`marquee.storage`). |
 
 Rows that turn out to be the same TMDB item are merged (files, watch state,
 favorites and playlist entries move to the surviving row).
@@ -138,12 +165,17 @@ favorites and playlist entries move to the surviving row).
 |------|----------|
 | `~/.config/marquee/config.toml` | settings and library folders |
 | `~/.local/share/marquee/library.db` (+ `-wal`, `-shm`) | the database |
+| `~/.config/marquee/plugins/<name>/` | plugins (`plugin.toml`, `init.lua`) |
+| `~/.local/state/marquee/plugins.log` | plugin log |
 | `~/.cache/marquee/images/{stem}_{width}.webp` | resized artwork: posters 200/400/780, fanart 640/1280, season posters 200/400, stills 300 |
 
 ## Testing
 
 - `cargo test` runs the parser table tests, DB tests against in-memory SQLite,
   scanner tests on temp folders, config round-trips, and quality/OMDb parsing.
+  `crates/scripting` tests the sandbox (escapes, time and memory limits,
+  `require`), permissions and error handling with real fixture plugins, and Lua
+  providers against a local HTTP server.
 - `cargo test -p marquee-core real_mpv -- --ignored` plays a file with the real mpv.
 - `MARQUEE_SCREENSHOTS=<dir> marquee-gui` walks the main screens, saves PNGs, prints
   startup time and RSS, and exits (visual checks). Variants:

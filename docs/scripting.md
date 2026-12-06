@@ -1,8 +1,10 @@
-# Scripting and plugins (M7) — design proposal
+# Scripting and plugins (M7)
 
-> **Status: proposal, not implemented.** This describes the planned plugin API so
-> it can be reviewed before any code is written. Names may still change until
-> `api_version = 1` ships.
+> **Status: implemented (plugin API 1).** This is both the design and the
+> reference for plugin authors. Examples live in
+> [`examples/plugins/`](../examples/plugins), and [`marquee.d.lua`](marquee.d.lua)
+> gives editors completion for the whole API. Parts not built yet are marked
+> *(later)*.
 
 marquee embeds **Lua 5.4** (via the [`mlua`](https://crates.io/crates/mlua) crate,
 with Lua compiled in — no system Lua needed). A plugin is a folder:
@@ -59,10 +61,15 @@ settings = { prefer_romaji = true }    # free-form; readable as marquee.settings
 ```
 
 - If the manifest asks for something not in `approved`, the plugin is **not loaded**
-  and `marquee plugins` / the GUI explain what's pending.
-  `marquee plugins approve anilist` copies the manifest's request into the config
-  (after showing it); the GUI gets the same as a dialog.
-- A plugin whose `version` changes and asks for *more* needs approval again.
+  and `marquee plugins` / Settings → Plugins explain what's pending.
+  `marquee plugins approve anilist` shows the request, asks, and copies it into the
+  config (`--yes` skips the question). `marquee plugins enable|disable NAME`
+  toggles an approved plugin. (An approval dialog in the GUI comes *later*; for now
+  Settings → Plugins lists plugins and points to these commands.)
+- Approval is checked on every start, so a plugin update that asks for *more*
+  needs approval again.
+- The plugin uses exactly what its manifest asks for, even if the config approves
+  more.
 
 ## Versioning
 
@@ -85,7 +92,8 @@ settings = { prefer_romaji = true }    # free-form; readable as marquee.settings
 Each plugin gets **its own Lua state** with:
 
 - Libraries: `string`, `table`, `math`, `utf8`, `coroutine`, and a restricted `base`:
-  - no `dofile`, no `loadfile`;
+  - no `dofile`, no `loadfile`, no `print` (use `marquee.print` / `marquee.log`);
+  - `collectgarbage` only accepts `"collect"`, `"count"` and `"step"`;
   - `load` accepts **text chunks only** (mode forced to `"t"`; precompiled bytecode
     can break out of the VM's safety checks), with the plugin's sandboxed
     environment as the default `env`;
@@ -96,32 +104,44 @@ Each plugin gets **its own Lua state** with:
   `a.b` → `a/b.lua`) **only inside the plugin's own folder**, rejects `..`, absolute
   paths and symlinks leading outside it, and caches modules per plugin. `package.path`
   and `package.cpath` are not used.
-- Limits: 64 MB of Lua memory per plugin; an instruction-count hook enforces a
-  **CPU time** limit per call (event hooks 250 ms, parser calls 50 ms each, provider
-  calls 2 s). Time spent waiting on the network is **not** counted: the Lua call
-  is suspended while marquee does the request.
-- Network only through `marquee.http`, only to approved hosts, HTTPS only, response
-  size cap (10 MB), no cookies, no raw sockets. HTTP has **its own timeout**:
-  10 s per request by default (`timeout` option, max 60 s), and at most 120 s of
-  total network wait per provider call. A timed-out request returns
-  `nil, "timeout"` to Lua instead of raising.
+- Limits: 64 MB of Lua memory per plugin; a hook (every 1000 instructions and on
+  every function call, so `pcall` can't swallow it) enforces a **CPU time** limit
+  per call: loading `init.lua` 1 s, event handlers 250 ms, parser calls 50 ms
+  each, provider calls 2 s, CLI commands 5 min. Time spent waiting on the network
+  is **not** counted: the Lua call is suspended while marquee does the request.
+- Network only through `marquee.http`, only to approved hosts (redirects are
+  checked too, at most 5), HTTPS only, response size cap (10 MB), no cookies, no
+  `Cookie`/`Host` headers, no raw sockets. HTTP has **its own timeout**: 10 s per
+  request by default (`timeout` option, max 60 s), and at most 120 s of total
+  network wait per provider call (30 s per event handler, 5 s per parser call). A
+  failed or timed-out request returns `nil, "timeout"` / `nil, "network error: …"`
+  instead of raising; asking for a host that isn't approved raises.
 - File reads only through `marquee.fs`, only inside approved `read` folders and the
-  plugin's own folder. No writes except `marquee.storage`.
+  plugin's own folder (paths are resolved first, so symlinks can't lead out). Files
+  over 10 MB can't be read. No writes except `marquee.storage`.
+- `marquee.on`, `.provider`, `.parser` and `.command` only work while `init.lua`
+  runs; everything is registered at load time.
 
 ## Failure handling
 
 - Plugins load on a background thread **after** the library is on screen. A slow or
   failing load never delays startup.
 - Every call into Lua is wrapped: an error or time-out is logged as
-  `[plugin anilist] on_item_added: init.lua:42: attempt to index nil` (to stderr,
-  the GUI status line, and `~/.local/state/marquee/plugins.log`).
+  `[plugin anilist] on item_added: init.lua:42: attempt to index nil` (warnings and
+  errors to stderr and the GUI status line; everything to
+  `~/.local/state/marquee/plugins.log`).
 - A load error disables the plugin for the session. Runtime errors are counted:
   after **3 errors** (or 1 CPU time-out) the plugin is disabled until
   restart, and the GUI says so. Parser and provider failures fall back to the
   built-in parser / TMDB, so the library is never left half-done.
 - All Lua runs on one **plugin host thread** (states are never shared between
-  threads). The scanner, sync and UI talk to it over channels with deadlines; if the
-  host doesn't answer in time, the built-in behaviour is used.
+  threads). The scanner, sync and UI talk to it through a queue: requests
+  (parser and provider calls, commands) are answered before queued events, and
+  every call has the CPU and network limits above, so an answer always comes; on
+  any failure the built-in behaviour is used.
+- Plugins load on that thread in the background. The scanner waits for loading
+  (at most 30 s) only if a plugin is enabled, so plugin parsers apply to the first
+  scan; events emitted before loading finishes are queued, not lost.
 
 ## The `marquee` API (Lua)
 
@@ -134,12 +154,12 @@ player or the UI (if the queue passes 10,000 events, the oldest
 
 | Event | Argument (table) | When |
 |-------|------------------|------|
-| `scan_complete` | `{ libraries = { {root, kind, added, updated, missing, unknown} }, duration_ms }` | after each scan |
-| `item_added` | `{ items = { {kind = "movie"\|"show"\|"episode", id, title, year, path}, … } }` | new library items were created; sent in **batches** (one per scan transaction, ≤ 500 items) |
-| `playback_start` | `{ kind, id, title, path, position }` | playback begins (embedded or external) |
+| `scan_complete` | `{ libraries = { {root, kind, added, updated, missing, unknown, skipped} }, duration_ms }` | after each scan (`skipped` is a reason, e.g. the folder is missing) |
+| `item_added` | `{ items = { {kind = "movie"\|"show"\|"episode", id, title, year, path, show_id, show, season, episode}, … } }` | new library items were created; sent in **batches** (≤ 500 items, after each scan transaction commits). Episode fields are only set for episodes |
+| `playback_start` | `{ kind = "movie"\|"episode", id, episode_ids, title, path, position }` | playback begins (embedded or external); `episode_ids` lists every episode of a multi-episode file |
 | `playback_progress` | `{ kind, id, position, duration, paused, reason = "tick"\|"pause"\|"resume"\|"seek" }` | throttled: about every 10 s while playing (the save cadence), plus right away on pause/resume and after a seek |
 | `playback_stop` | `{ kind, id, position, duration, finished }` | playback ends; progress is already saved |
-| `watched` | `{ kind, id, watched }` | an item becomes watched / unwatched (by playback or by hand) |
+| `watched` | `{ kind, id, watched }` | an item becomes watched / unwatched (by playback, by hand, or by a plugin) |
 
 `item_added` batches can be **large**: the first scan of a library reports every
 movie, show and episode in it (tens of thousands of items in batches of 500).
@@ -166,18 +186,19 @@ A provider can match items and supply their details instead of (or before) TMDB.
 marquee.provider {
   name = "anilist",
   kinds = { "show" },            -- "movie" and/or "show"
-  priority = 50,                 -- higher runs first; TMDB is 0
-  -- optional: only consider items this function accepts
-  applies = function(item) return item.path:find("/Anime/") ~= nil end,
+  priority = 50,                 -- > 0: before TMDB; <= 0: only when TMDB finds nothing. Default 10
+  -- optional: only consider queries this function accepts (same table as search gets)
+  applies = function(q) return (q.path or ""):find("/Anime/") ~= nil end,
 
-  search = function(q)           -- q = { title, year, kind }
+  search = function(q)           -- q = { kind, title, year, path, imdb_id } (year/path/imdb_id may be nil)
     -- return candidates, best first: { { id = "21", title = "...", year = 2013, score = 0.97 } }
   end,
 
-  details = function(id, kind)   -- id from search
+  details = function(id, kind)   -- id from search (always a string)
     return {
-      title = "...", original_title = "...", year = 2013, overview = "...",
-      genres = { "Action" }, rating = 8.5, tags = { "..." },
+      title = "...", original_title = "...", year = 2013, overview = "...", tagline = "...",
+      genres = { "Action" }, rating = 8.5, tags = { "..." }, runtime = 24,   -- minutes
+      certification = "TV-14", status = "Ended", release_date = "2013-04-07",
       poster_url = "https://...", fanart_url = "https://...",
       external_ids = { tmdb = 1429, imdb = "tt2560140" },   -- optional, lets TMDB fill gaps
       seasons = { { number = 1, episodes = { { number = 1, title = "...", air_date = "2013-04-07", overview = "..." } } } },
@@ -187,35 +208,51 @@ marquee.provider {
 ```
 
 - Order: for each unmatched item, providers whose `kinds` and `applies` match are
-  tried by priority; the first confident `search` result (score ≥ 0.8, or the user's
-  pick in "Fix match") wins. TMDB is the built-in provider at priority 0.
-- Results are stored with their source (`anilist:21`), so the item is never
-  searched again; "Fix match" lists candidates from every provider.
+  tried by priority; the first confident `search` result (score ≥ 0.8; a missing
+  score counts as 1) wins. TMDB is the built-in provider at priority 0. A provider
+  error falls through to the next provider / TMDB.
+- Results are stored with their source (`anilist 21`, in the `external_ids` table),
+  so the item is never searched again, and later refreshes of a show ask the same
+  provider. If `details` names a `tmdb_id`, TMDB fills in what the provider left
+  empty (cast, artwork, episode stills).
+- Provider names must be unique, and can't be `tmdb`, `imdb` or `local`.
 - Artwork URLs go through the same download-and-resize image cache (the provider's
   approved `network` hosts must cover the image host).
+- *(later)* "Fix match" still searches TMDB only.
 
 ### Parser overrides — `marquee.parser{...}`
 
 For naming schemes the built-in parser doesn't know. Called **before** the
-built-in parser, only for paths matching `pattern` (a Lua pattern, checked in Rust
-cheaply first), so scans stay fast.
+built-in parser, only for paths matching `pattern`, so scans stay fast: the
+pattern is a **regular expression** ([regex-lite syntax](https://docs.rs/regex-lite),
+e.g. `\d`, `(?i)`, no look-around) matched against the path relative to the
+library folder, in Rust, before any Lua runs. (It is not a Lua pattern: Lua
+patterns would have to run on the plugin thread for every file.)
 
 ```lua
 marquee.parser {
   name = "daily-shows",
-  pattern = "%d%d%d%d[%.%-]%d%d[%.%-]%d%d",       -- e.g. Show.2024.01.05.mkv
-  parse = function(path, kind)                       -- path relative to the library folder
+  pattern = [[\d{4}[.-]\d\d[.-]\d\d]],             -- e.g. Show/Show.2024.01.05.mkv
+  parse = function(path, kind)                       -- path relative to the library folder;
+                                                     -- kind = "movies" | "tv" | "mixed"
     local show, y, m, d = path:match("([^/]+)/[^/]*(%d%d%d%d)[%.%-](%d%d)[%.%-](%d%d)")
     if not show then return nil end                   -- nil = let the built-in parser try
-    return { type = "episode", show = show, season = tonumber(y),
+    return { type = "episode", show = show, show_dir = show, season = tonumber(y),
              episodes = { tonumber(m .. d) }, title = nil }
-    -- or { type = "movie", title = "...", year = 2001 }, or { type = "ignore" }
+    -- or { type = "movie", title = "...", year = 2001, tmdb_id = 949 },
+    -- or { type = "unknown" } (list it as unrecognized), or { type = "ignore" } (skip the file)
   end,
 }
 ```
 
-Changing a parser plugin (or its version) re-parses the library once, like a
-built-in parser update.
+Episode results take `show`, `season` (default 1), `episode = N` or
+`episodes = { … }`, and optionally `title`, `year` (the show's), `tmdb_id` and
+`show_dir`: the folder (relative, one of the path's parents) that holds the show,
+so its episodes group under one show. If several plugin parsers match a path, the
+first non-`nil` answer wins (plugins in folder-name order).
+
+Changing which parser plugins are enabled (or their versions) re-parses the
+library once, like a built-in parser update.
 
 ### Library — `marquee.library`
 
@@ -228,6 +265,7 @@ marquee.library.episodes(show_id)          -- { {id, season, episode, title, wat
 marquee.library.item("movie", id)          -- full details incl. files, cast, scores
 marquee.library.watch_state("episode", id) -- { position, duration, watched, last_played }
 marquee.library.search("heat")             -- same matching as the search box
+marquee.library.tags("movie", id)          -- { "comfort", … } (user tags)
 ```
 
 Limited writes (each needs `library_write` approval):
@@ -235,10 +273,13 @@ Limited writes (each needs `library_write` approval):
 ```lua
 marquee.library.set_watched("movie", id, true)     -- "watched"
 marquee.library.add_tag("movie", id, "comfort")    -- "tags": user tags, kept apart from
-marquee.library.remove_tag("movie", id, "comfort") --        TMDB keywords; filterable in the GUI
+marquee.library.remove_tag("movie", id, "comfort") --        TMDB keywords
 ```
 
-No deletes, no renames, no SQL.
+`set_watched` works on `"movie"` and `"episode"` and returns false if the item
+doesn't exist; when the state really changes, every plugin gets a `watched` event.
+Tags work on movies, shows and episodes (1–100 characters). No deletes, no
+renames, no SQL. *(later)* a tag filter in the GUI grid.
 
 ### CLI commands — `marquee.command{...}`
 
@@ -248,24 +289,27 @@ marquee.command {
   help = "Push watched anime to AniList",
   run = function(args)                -- args = { "--dry-run", ... }
     marquee.print("done")              -- stdout; return a number for the exit code
-  end,
+  end,                                 -- (nothing/true = 0, false = 1)
 }
 ```
 
-Runs as `marquee anilist-sync [args]`. Built-in commands always win a name clash;
-`marquee help` lists plugin commands under their plugin.
+Runs as `marquee anilist-sync [args]`. Needs the `commands` permission. Built-in
+commands always win a name clash (the plugin's command is dropped, with a
+warning); `marquee help` lists plugin commands under their plugin.
 
 ### Utilities
 
 | Function | Notes |
 |----------|-------|
-| `marquee.log.debug/info/warn/error(msg)` | prefixed with the plugin name |
+| `marquee.log.debug/info/warn/error(...)` | prefixed with the plugin name; warn/error also reach stderr and the GUI status line |
+| `marquee.print(...)` | a line on stdout (CLI commands); logged in the GUI |
 | `marquee.http.get(url, {headers, timeout})`, `marquee.http.post(url, body, opts)` | returns `{status, headers, body}`, or `nil, err` on timeout/network error; approved hosts only; `timeout` in seconds (default 10, max 60) |
-| `marquee.json.encode(v)`, `marquee.json.decode(s)` | |
-| `marquee.fs.read(path)`, `marquee.fs.list(dir)` | approved folders only |
-| `marquee.storage.get(key)`, `.set(key, value)` | small per-plugin key/value store, kept in the database |
+| `marquee.json.encode(v)`, `marquee.json.decode(s)` | JSON `null` decodes to `nil` |
+| `marquee.fs.read(path)`, `marquee.fs.list(dir)` | approved folders only; relative paths are inside the plugin folder; `list` returns `{ {name, dir, size}, … }` sorted by name |
+| `marquee.storage.get(key)`, `.set(key, value)` | per-plugin key/value store in the database: any JSON-able value, 64 KiB per value, 1 MiB per plugin; `set(key, nil)` deletes |
 | `marquee.settings` | the `[plugins.<name>].settings` table from the config |
-| `marquee.version`, `marquee.api_version`, `marquee.has(name)` | feature detection |
+| `marquee.plugin.name/version/dir` | this plugin |
+| `marquee.version`, `marquee.api_version`, `marquee.has(name)` | feature detection: `has("http.post")`, `has("library.add_tag")`, … |
 
 A `marquee.d.lua` file with [LuaLS](https://luals.github.io) annotations ships in
 `docs/` for editor completion.
@@ -280,17 +324,20 @@ A `marquee.d.lua` file with [LuaLS](https://luals.github.io) annotations ships i
 ## How it fits into the code
 
 ```
-crates/core/src/hooks.rs      NEW  Event enum + trait Hooks (no-op default):
-                                   emit(event), parse_override(path, kind) -> Option<Parsed>
-crates/meta/src/provider.rs   NEW  trait MetadataProvider (search, details); TMDB becomes
-                                   the built-in implementation
-crates/scripting/             NEW  marquee-scripting: implements Hooks + MetadataProvider
-  src/lib.rs                       PluginHost: discover, check manifest/approval, start thread
-  src/manifest.rs                  plugin.toml, api_version range
-  src/sandbox.rs                   Lua state setup, stdlib allowlist, memory/time limits
-  src/host.rs                      plugin thread, channels with deadlines, error counting
-  src/api/{events,providers,parsers,library,commands,http,fs,storage,log,json}.rs
-  tests/                           fixture plugins (good, erroring, looping, over-asking)
+crates/core/src/hooks.rs           Event enum + trait Hooks (no-op default): emit(event),
+                                   parse_override(path, kind), parser_fingerprint()
+crates/core/src/db/plugins.rs      what plugins read and write: library queries as JSON,
+                                   user tags, plugin storage
+crates/meta/src/provider.rs        trait MetadataProvider (search, details, image); TMDB
+                                   stays built in, plugin providers are asked around it
+crates/scripting/                  marquee-scripting: implements Hooks + MetadataProvider
+  src/manifest.rs                  plugin.toml, api_version range, discovery + approval state
+  src/sandbox.rs                   Lua state setup, stdlib allowlist, require, memory/time limits
+  src/net.rs                       HTTPS client with the host allowlist
+  src/api.rs                       the `marquee` table
+  src/convert.rs                   events/queries into Lua, provider/parser results out of it
+  src/host.rs                      PluginHost: plugin thread, request/event queue, error counting
+  tests/host.rs                    fixture plugins (good, erroring, looping, over-asking)
 examples/plugins/
   hook-logger/                     logs every event (no permissions)
   anilist-provider/                metadata provider stub (network: graphql.anilist.co)
@@ -314,12 +361,11 @@ without (`--no-default-features`).
 | **CLI** | `match` on built-in command names | unknown commands fall through to plugin commands |
 | **GUI** | backend threads own all I/O | a plugin host thread alongside them; plugin errors shown in the status line and Settings |
 
-None of these are needed for the current milestone, and none break existing
-behaviour; the config one should land first so the file format is settled.
+All of these landed with M7 except the grid's user-tag filter *(later)*.
 
 ## Implementation order
 
-M7 lands as separate commits/PRs, each leaving the app fully working:
+M7 landed as separate commits, each leaving the app fully working:
 
 1. **Provider refactor + migration** (its own commit): `005_external_ids.sql`
    (`external_ids(item_kind, item_id, provider, external_id)`, a `source` column on
@@ -334,7 +380,7 @@ M7 lands as separate commits/PRs, each leaving the app fully working:
    API, `marquee plugins` CLI, example plugins, `docs/marquee.d.lua`; then GUI
    surfacing (status line, Settings → Plugins).
 
-## Example plugins (to ship with M7)
+## Example plugins
 
 `examples/plugins/hook-logger/plugin.toml`:
 
@@ -358,5 +404,11 @@ end
 ```
 
 `examples/plugins/anilist-provider/` registers a `marquee.provider` for shows under
-an `Anime` folder that queries `https://graphql.anilist.co` (search by title, details
-by id, cover art), with TMDB filling in what AniList lacks via `external_ids`.
+an `Anime` folder that queries `https://graphql.anilist.co`: search by title (scored
+against the English and romaji titles and the year), details by id (overview,
+genres, tags, score, cover and banner art, and episode titles where AniList has
+them). A provider that knows the TMDB id would return it as `tmdb_id` so TMDB fills
+in cast and episode stills; AniList doesn't, so this one stands alone.
+
+To try one, copy its folder into `~/.config/marquee/plugins/` and run
+`marquee plugins approve <name>`.

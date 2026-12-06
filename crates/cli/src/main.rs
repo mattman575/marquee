@@ -12,6 +12,9 @@ use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
 use marquee_meta::{Ctx, Event, Outcome, Summary};
 
+mod plugins;
+use plugins::Plugins;
+
 const USAGE: &str = "\
 marquee — local media library
 
@@ -39,6 +42,11 @@ COMMANDS:
                                Print the library from the database (default: movies + shows)
     stats                      Library counts
     paths                      Show config / database / cache locations
+    plugins [list]             List Lua plugins and their state
+    plugins approve <NAME> [--yes]
+                               Show what a plugin asks for; allow it and enable it
+    plugins enable|disable <NAME>
+                               Turn an approved plugin on or off
     help                       This message
 ";
 
@@ -118,20 +126,20 @@ fn print_summary(s: &Summary, t: Instant) {
     );
 }
 
-fn run_match(conn: &mut Connection, cfg: &Config, retry_failed: bool) -> Result<()> {
-    let ctx = Ctx::from_config(cfg)?;
+fn run_match(conn: &mut Connection, cfg: &Config, retry_failed: bool, plugins: &Plugins) -> Result<()> {
+    let ctx = Ctx::with_providers(cfg, plugins.providers())?;
     let t = Instant::now();
     let summary = marquee_meta::block_on(marquee_meta::match_pending(conn, &ctx, retry_failed, print_event))?;
     print_summary(&summary, t);
     Ok(())
 }
 
-fn run_scan(conn: &mut Connection, cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
+fn run_scan(conn: &mut Connection, cfg: &Config, cfg_path: &std::path::Path, plugins: &Plugins) -> Result<()> {
     if cfg.libraries.is_empty() {
         bail!("no library folders yet — add one with `marquee add <FOLDER>` (config: {})", cfg_path.display());
     }
     let t = Instant::now();
-    let report = scanner::scan(conn, cfg)?;
+    let report = scanner::scan_with(conn, cfg, &*plugins.hooks())?;
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -259,12 +267,12 @@ fn run_fix(db_path: &std::path::Path, cfg: &Config, rest: &[String]) -> Result<(
     Ok(())
 }
 
-fn run_watch(db_path: &std::path::Path, cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
+fn run_watch(db_path: &std::path::Path, cfg: &Config, cfg_path: &std::path::Path, plugins: Plugins) -> Result<()> {
     let mut conn = db::open(db_path)?;
-    run_scan(&mut conn, cfg, cfg_path)?;
+    run_scan(&mut conn, cfg, cfg_path, &plugins)?;
     let has_key = cfg.tmdb_api_key.is_some();
     if has_key {
-        run_match(&mut conn, cfg, false)?;
+        run_match(&mut conn, cfg, false, &plugins)?;
     }
     let roots: Vec<PathBuf> = cfg.libraries.iter().map(|l| l.path.clone()).collect();
     let (c, p) = (cfg.clone(), cfg_path.to_owned());
@@ -272,8 +280,8 @@ fn run_watch(db_path: &std::path::Path, cfg: &Config, cfg_path: &std::path::Path
         let what = if ch.overflow { "many changes".to_owned() } else { format!("{} change(s)", ch.events) };
         let first = ch.paths.first().map(|p| format!(", e.g. {}", p.display())).unwrap_or_default();
         println!("\n— {what}{first}");
-        let result =
-            run_scan(&mut conn, &c, &p).and_then(|()| if has_key { run_match(&mut conn, &c, false) } else { Ok(()) });
+        let result = run_scan(&mut conn, &c, &p, &plugins)
+            .and_then(|()| if has_key { run_match(&mut conn, &c, false, &plugins) } else { Ok(()) });
         if let Err(e) = result {
             eprintln!("error: {e:#}");
         }
@@ -303,12 +311,16 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let args = parse_args()?;
-    if args.command == "help" {
+    if args.command == "help" && args.config.is_none() && !config::default_config_path().is_ok_and(|p| p.exists()) {
         print!("{USAGE}");
         return Ok(());
     }
     let (cfg, cfg_path) = load_config(&args)?;
     let db_path = cfg.db_path()?;
+    let needs_plugins =
+        matches!(args.command.as_str(), "scan" | "match" | "sync" | "watch" | "play" | "refresh" | "help")
+            || !plugins::RESERVED.contains(&args.command.as_str());
+    let plugins = if needs_plugins { Plugins::start(&cfg, &db_path) } else { Plugins::none() };
 
     match args.command.as_str() {
         "folders" => {
@@ -349,21 +361,32 @@ fn run() -> Result<()> {
             println!("db:     {}", db_path.display());
             println!("cache:  {}", config::project_dirs()?.cache_dir().display());
         }
+        "help" => {
+            print!("{USAGE}");
+            let extra = plugins.command_help();
+            if !extra.is_empty() {
+                println!("\nPLUGIN COMMANDS:");
+                for line in extra {
+                    println!("{line}");
+                }
+            }
+        }
+        "plugins" => plugins::command(&cfg, &cfg_path, &args.rest)?,
         "scan" => {
             let mut conn = db::open(&db_path)?;
-            run_scan(&mut conn, &cfg, &cfg_path)?;
+            run_scan(&mut conn, &cfg, &cfg_path, &plugins)?;
         }
         "match" => {
             let retry = args.rest.iter().any(|a| a == "--retry-failed");
             let mut conn = db::open(&db_path)?;
-            run_match(&mut conn, &cfg, retry)?;
+            run_match(&mut conn, &cfg, retry, &plugins)?;
         }
         "sync" => {
             let mut conn = db::open(&db_path)?;
-            run_scan(&mut conn, &cfg, &cfg_path)?;
-            run_match(&mut conn, &cfg, false)?;
+            run_scan(&mut conn, &cfg, &cfg_path, &plugins)?;
+            run_match(&mut conn, &cfg, false, &plugins)?;
         }
-        "watch" => run_watch(&db_path, &cfg, &cfg_path)?,
+        "watch" => return run_watch(&db_path, &cfg, &cfg_path, plugins),
         "fix" => run_fix(&db_path, &cfg, &args.rest)?,
         "play" => {
             let from_start = args.rest.iter().any(|a| a == "--from-start");
@@ -379,7 +402,9 @@ fn run() -> Result<()> {
             }
             let req = player::PlayRequest { source: item.path, title: item.title, target: item.target, start };
             let stop = std::sync::atomic::AtomicBool::new(false);
-            player::Player::from_config(&cfg).play(&conn, &req, &stop, |e| {
+            let mut mpv = player::Player::from_config(&cfg);
+            mpv.hooks = plugins.hooks();
+            mpv.play(&conn, &req, &stop, |e| {
                 if let player::PlayerEvent::Finished { position, duration, watched } = e {
                     let total = duration.map(|d| format!(" / {}", player::format_time(d))).unwrap_or_default();
                     let state = if *watched { "watched" } else { "progress saved" };
@@ -391,7 +416,7 @@ fn run() -> Result<()> {
             let all = args.rest.iter().any(|a| a == "--all");
             let filter = args.rest.iter().find(|a| !a.starts_with("--")).map(String::as_str);
             let mut conn = db::open(&db_path)?;
-            let ctx = Ctx::from_config(&cfg)?;
+            let ctx = Ctx::with_providers(&cfg, plugins.providers())?;
             let t = Instant::now();
             let summary =
                 marquee_meta::block_on(marquee_meta::refresh_shows(&mut conn, &ctx, filter, all, print_event))?;
@@ -464,7 +489,18 @@ fn run() -> Result<()> {
             println!("missing files:   {}", s.missing_files);
             println!("unrecognized:    {}", s.unknown_files);
         }
-        other => bail!("unknown command '{other}'\n\n{USAGE}"),
+        other => match plugins.run_command(other, &args.rest) {
+            None => bail!("unknown command '{other}'\n\n{USAGE}"),
+            Some(result) => {
+                let code = result?;
+                plugins.finish();
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+        },
     }
+    plugins.finish();
     Ok(())
 }

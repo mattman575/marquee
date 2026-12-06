@@ -201,6 +201,8 @@ pub struct MarqueeApp {
     libraries: Option<Vec<LibraryFolder>>,
     folders: Option<FoldersDialog>,
     settings_info: Option<crate::backend::SettingsInfo>,
+    /// Installed plugins (None until they've loaded).
+    plugin_rows: Option<Vec<crate::plugins::PluginRow>>,
     settings: Option<SettingsDialog>,
     /// mpv options changed: recreate the built-in player before the next play.
     reset_player: bool,
@@ -247,6 +249,7 @@ impl MarqueeApp {
             libraries: None,
             folders: None,
             settings_info: None,
+            plugin_rows: None,
             settings: None,
             reset_player: false,
             shots: Shots::from_env(),
@@ -331,6 +334,8 @@ impl MarqueeApp {
                         d.save_result(result);
                     }
                 }
+                FromBackend::Plugins(rows) => self.plugin_rows = Some(rows),
+                FromBackend::PluginMessage(msg) => self.status = msg,
                 FromBackend::KeyTest(result) => {
                     if let Some(d) = &mut self.settings {
                         d.key_result(result);
@@ -505,7 +510,13 @@ impl MarqueeApp {
         let Some(setup) = self.player_setup.clone() else { return };
         if self.embedded.is_none() {
             let created = match &self.gpa {
-                Some(gpa) => Embedded::new(ctx, std::sync::Arc::clone(gpa), setup.db_path.clone(), &setup.mpv_args),
+                Some(gpa) => Embedded::new(
+                    ctx,
+                    std::sync::Arc::clone(gpa),
+                    setup.db_path.clone(),
+                    &setup.mpv_args,
+                    setup.hooks.clone(),
+                ),
                 None => Err("no OpenGL context".into()),
             };
             self.embedded = Some(created);
@@ -747,7 +758,9 @@ impl eframe::App for MarqueeApp {
         }
         if let Some(dialog) = &mut self.settings {
             let counts = self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
-            if let Some(a) = dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default(), counts) {
+            if let Some(a) =
+                dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default(), counts, self.plugin_rows.as_deref())
+            {
                 match a {
                     SettingsAction::Save(cfg) => self.backend.send(ToReader::SaveSettings(cfg)),
                     SettingsAction::TestKey(key) => self.backend.send(ToReader::TestKey(key)),

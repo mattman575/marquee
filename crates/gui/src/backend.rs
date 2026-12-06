@@ -20,12 +20,15 @@ use eframe::egui;
 use marquee_core::config::{self, Config, LibraryKind, PlayerMode};
 use marquee_core::db::watch::{self, WatchTarget};
 use marquee_core::db::{self, queries};
+use marquee_core::hooks::SharedHooks;
 use marquee_core::model::{MovieDetail, MovieRow, PlaylistDetail, PlaylistRow, ShowDetail, ShowRow};
 use marquee_core::player::{self, PlayRequest, Player, PlayerEvent, format_time};
 use marquee_core::rusqlite::Connection;
 use marquee_core::scanner;
 use marquee_core::watcher;
 use marquee_meta::{Ctx, Event, Hit, Outcome};
+
+use crate::plugins::{PluginRow, Plugins};
 
 #[derive(Debug, Default)]
 pub struct Library {
@@ -92,6 +95,10 @@ pub enum FromBackend {
     SettingsSaved(Result<(), String>),
     /// "Test key" result: Ok(message) or Err(reason).
     KeyTest(Result<String, String>),
+    /// Installed plugins (once they've loaded).
+    Plugins(Vec<PluginRow>),
+    /// A plugin warning or error, for the status line.
+    PluginMessage(String),
     Error(String),
 }
 
@@ -115,6 +122,8 @@ pub struct PlayerSetup {
     pub mode: PlayerMode,
     pub mpv_args: Vec<String>,
     pub db_path: PathBuf,
+    /// Where playback events go (plugins).
+    pub hooks: SharedHooks,
 }
 
 /// Work for the sync thread.
@@ -308,18 +317,36 @@ fn reader_main(
     // Startup: show what the DB has right away, then sync in the background.
     send_library(&notify, &conn);
     send_playlists(&notify, &conn);
+    let plugins = {
+        let (n1, n2) = (notify.clone(), notify.clone());
+        Plugins::start(
+            &cfg,
+            &db_path,
+            move |msg| n1.send(FromBackend::PluginMessage(msg)),
+            move || n2.send(FromBackend::WatchChanged),
+        )
+    };
+    let hooks = plugins.hooks();
     notify.send(FromBackend::PlayerSetup(PlayerSetup {
         mode: cfg.player,
         mpv_args: cfg.mpv_args.clone(),
         db_path: db_path.clone(),
+        hooks: hooks.clone(),
     }));
+    {
+        let (n, p, c) = (notify.clone(), plugins.clone(), cfg.clone());
+        thread::Builder::new()
+            .name("marquee-plugin-list".into())
+            .spawn(move || n.send(FromBackend::Plugins(p.rows(&c))))
+            .expect("spawn thread");
+    }
     notify.send(FromBackend::Libraries(cfg.libraries.clone()));
     send_settings(&notify, &cfg_path, &db_path, &overrides);
     {
-        let (n, c, p) = (notify.clone(), cfg.clone(), db_path.clone());
+        let (n, c, p, pl) = (notify.clone(), cfg.clone(), db_path.clone(), plugins.clone());
         thread::Builder::new()
             .name("marquee-sync".into())
-            .spawn(move || sync_main(n, c, p, sync_requests))
+            .spawn(move || sync_main(n, c, p, pl, sync_requests))
             .expect("spawn sync thread");
     }
     let mut watcher = if cfg.watch { start_watcher(&notify, &cfg, sync_tx.clone()) } else { None };
@@ -333,15 +360,18 @@ fn reader_main(
         tx
     };
 
-    let playing = Arc::new(AtomicBool::new(false));
+    let playback = Playback { playing: Arc::new(AtomicBool::new(false)), hooks: hooks.clone() };
     for cmd in commands {
         match cmd {
             ToReader::Play { file_id, from_start } => {
-                play_file(&notify, &conn, &cfg, &db_path, &playing, file_id, from_start)
+                play_file(&notify, &conn, &cfg, &db_path, &playback, file_id, from_start)
             }
-            ToReader::PlayExternal(req) => play_external(&notify, &cfg, &db_path, &playing, req),
+            ToReader::PlayExternal(req) => play_external(&notify, &cfg, &db_path, &playback, req),
             ToReader::SetWatched { target, watched } => match watch::set_watched(&conn, &target, watched) {
-                Ok(()) => notify.send(FromBackend::WatchChanged),
+                Ok(()) => {
+                    player::emit_watched(&hooks, &target, watched);
+                    notify.send(FromBackend::WatchChanged)
+                }
                 Err(e) => notify.send(FromBackend::Error(e.to_string())),
             },
             ToReader::Search { shows, query, year, seq } => {
@@ -360,6 +390,7 @@ fn reader_main(
                         mode: cfg.player,
                         mpv_args: cfg.mpv_args.clone(),
                         db_path: db_path.clone(),
+                        hooks: hooks.clone(),
                     }));
                     send_settings(&notify, &cfg_path, &db_path, &overrides);
                     notify.send(FromBackend::SettingsSaved(Ok(())));
@@ -440,7 +471,7 @@ fn reader_main(
                 let finished =
                     watch::playable(&conn, after).ok().flatten().and_then(|p| p.state).is_some_and(|s| s.watched);
                 if finished {
-                    play_file(&notify, &conn, &cfg, &db_path, &playing, next, false);
+                    play_file(&notify, &conn, &cfg, &db_path, &playback, next, false);
                 } else {
                     notify.send(FromBackend::QueueStopped);
                 }
@@ -458,7 +489,7 @@ fn play_file(
     conn: &Connection,
     cfg: &Config,
     db_path: &std::path::Path,
-    playing: &Arc<AtomicBool>,
+    playback: &Playback,
     file_id: i64,
     from_start: bool,
 ) {
@@ -467,7 +498,7 @@ fn play_file(
             let start = if from_start { None } else { item.state.as_ref().and_then(|s| s.resume_point()) };
             let req = PlayRequest { source: item.path, title: item.title, target: item.target, start };
             if cfg.player == PlayerMode::External {
-                play_external(notify, cfg, db_path, playing, req);
+                play_external(notify, cfg, db_path, playback, req);
             } else {
                 notify.send(FromBackend::PlayEmbedded(req));
             }
@@ -509,19 +540,23 @@ fn edit(notify: &Notify, conn: &Connection, result: marquee_core::Result<()>) {
     }
 }
 
+/// What starting playback needs besides the request.
+struct Playback {
+    /// An external mpv is running.
+    playing: Arc<AtomicBool>,
+    /// Plugin hooks for playback events.
+    hooks: SharedHooks,
+}
+
 /// External mpv on its own thread (one at a time).
-fn play_external(
-    notify: &Notify,
-    cfg: &Config,
-    db_path: &std::path::Path,
-    playing: &Arc<AtomicBool>,
-    req: PlayRequest,
-) {
-    if playing.swap(true, Ordering::AcqRel) {
+fn play_external(notify: &Notify, cfg: &Config, db_path: &std::path::Path, playback: &Playback, req: PlayRequest) {
+    if playback.playing.swap(true, Ordering::AcqRel) {
         notify.send(FromBackend::Playing("Already playing — close mpv first".into()));
         return;
     }
-    let (n, p, db, flag) = (notify.clone(), Player::from_config(cfg), db_path.to_owned(), Arc::clone(playing));
+    let mut p = Player::from_config(cfg);
+    p.hooks = playback.hooks.clone();
+    let (n, db, flag) = (notify.clone(), db_path.to_owned(), Arc::clone(&playback.playing));
     thread::Builder::new()
         .name("marquee-player".into())
         .spawn(move || {
@@ -673,13 +708,16 @@ fn lookup_main(notify: Notify, cfg: Config, requests: Receiver<Lookup>) {
     }
 }
 
-fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiver<SyncJob>) {
+fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, plugins: Plugins, requests: Receiver<SyncJob>) {
     let mut conn = match db::open(&db_path) {
         Ok(c) => c,
         Err(e) => return notify.send(FromBackend::Error(e.to_string())),
     };
     let rt = marquee_meta::runtime();
-    let mut ctx = Ctx::from_config(&cfg).ok(); // no key: scan only
+    // Plugin providers are known once plugins load; plugin parsers apply to the scan.
+    let providers = plugins.providers();
+    let hooks = plugins.hooks();
+    let mut ctx = Ctx::with_providers(&cfg, providers.clone()).ok(); // no key: scan only
     let mut jobs = if cfg.libraries.is_empty() { Vec::new() } else { vec![SyncJob::Sync] };
     loop {
         // Fixes run first (someone is waiting on them); any number of sync
@@ -691,7 +729,7 @@ fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiv
                 SyncJob::Sync => sync = true,
                 SyncJob::Reconfigure(c) => {
                     cfg = *c;
-                    ctx = Ctx::from_config(&cfg).ok();
+                    ctx = Ctx::with_providers(&cfg, providers.clone()).ok();
                     sync = true;
                 }
                 SyncJob::RetryFailed | SyncJob::RefreshShows => {
@@ -758,7 +796,7 @@ fn sync_main(notify: Notify, mut cfg: Config, db_path: PathBuf, requests: Receiv
                 };
                 notify.send(FromBackend::Status(format!("{what} — syncing…")));
             }
-            let summary = sync_once(&notify, &cfg, &mut conn, &rt, ctx.as_ref());
+            let summary = sync_once(&notify, &cfg, &mut conn, &rt, ctx.as_ref(), &hooks);
             notify.send(FromBackend::SyncDone(summary));
         }
         // Block until the next request, then take everything that queued up.
@@ -776,10 +814,11 @@ fn sync_once(
     conn: &mut Connection,
     rt: &marquee_meta::Runtime,
     ctx: Option<&std::sync::Arc<Ctx>>,
+    hooks: &SharedHooks,
 ) -> String {
     let t = Instant::now();
     notify.send(FromBackend::Status("Scanning library…".into()));
-    let report = match scanner::scan(conn, cfg) {
+    let report = match scanner::scan_with(conn, cfg, &**hooks) {
         Ok(r) => r,
         Err(e) => return format!("Scan failed: {e}"),
     };

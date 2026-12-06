@@ -66,14 +66,23 @@ impl Shots {
         std::fs::create_dir_all(&dir).ok()?;
         let play = std::env::var_os("MARQUEE_SCREENSHOTS_PLAY").is_some();
         if std::env::var_os("MARQUEE_SCREENSHOTS_SETTINGS").is_some() {
-            let names =
-                vec!["s0-grid", "s1-library", "s2-metadata", "s3-playback", "s4-advanced", "s5-about", "s6-saved"];
+            let names = vec![
+                "s0-grid",
+                "s1-library",
+                "s2-metadata",
+                "s3-playback",
+                "s4-advanced",
+                "s5-plugins",
+                "s6-about",
+                "s7-saved",
+            ];
             let steps: Vec<fn() -> Step> = vec![
                 || Step::Settings(0),
                 || Step::Settings(1),
                 || Step::Settings(2),
                 || Step::Settings(3),
                 || Step::Settings(4),
+                || Step::Settings(5),
                 || Step::EditSettings,
                 || Step::Quit,
             ];

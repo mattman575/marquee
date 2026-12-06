@@ -34,6 +34,9 @@ new or unmatched items; a background scan diffs disk against the database.
 - **Folder watcher**: new files show up by themselves (inotify).
 - **Fix match**: pick the right TMDB entry when automatic matching gets it wrong.
 - **CLI** for everything headless: scan, match, list, play, fix, watch.
+- **Lua plugins** (sandboxed, opt-in, with permissions you approve): react to
+  scans and playback, add metadata sources, teach the scanner new naming schemes,
+  tag items, add CLI commands. See [docs/scripting.md](docs/scripting.md).
 - **Settings screen** for every config option; the config file stays hand-editable.
 
 ## Status / roadmap
@@ -44,8 +47,8 @@ new or unmatched items; a background scan diffs disk against the database.
 - [x] **M4** — mpv launch + resume tracking
 - [x] **M5** — file watcher, fix match, search/filter
 - [x] **M6** — embedded libmpv; settings screen; movie details, favorites, playlists
-- [ ] **M7 — Scripting** _(planned)_: Lua plugins (event hooks, metadata providers,
-  parser overrides, CLI commands). Design proposal: [docs/scripting.md](docs/scripting.md).
+- [x] **M7** — Lua plugins: event hooks, metadata providers, parser overrides, user
+  tags, CLI commands ([docs/scripting.md](docs/scripting.md))
 - [ ] Later: plugin-defined sidebar views/filters and theming in the GUI.
 
 ## Install / build
@@ -62,8 +65,9 @@ marquee is Linux-only (it uses inotify and XDG paths) and is built from source.
 | ffmpeg (`ffprobe`), optional | file quality | `ffmpeg` | `ffmpeg` | `ffmpeg` |
 
 libmpv is loaded at runtime with `dlopen`, so building needs no mpv headers; without
-it the app falls back to launching `mpv`. No system Lua is needed now or later
-(the scripting milestone vendors Lua 5.4).
+it the app falls back to launching `mpv`. No system Lua is needed: Lua 5.4 is
+compiled in for plugins (build with `--no-default-features` to leave plugin support
+out).
 
 ```sh
 git clone https://github.com/mattman575/marquee
@@ -159,10 +163,30 @@ marquee refresh ["Title"] [--all]               # re-fetch ongoing shows
 marquee list [movies|shows|episodes|unknown|unmatched]
 marquee stats                                   # library counts
 marquee paths                                   # config / database / cache locations
+marquee plugins                                 # Lua plugins and their state
+marquee plugins approve NAME [--yes]            # show what a plugin asks for, allow + enable it
+marquee plugins enable|disable NAME
 ```
 
 `list`, `stats` and `paths` read only the database. Every command takes
-`--config PATH` and `--db PATH`.
+`--config PATH` and `--db PATH`. Enabled plugins can add commands of their own;
+`marquee help` lists them.
+
+## Plugins
+
+Plugins are folders in `~/.config/marquee/plugins/` with a `plugin.toml` and an
+`init.lua`. They are off until you approve them, and only get what they asked for
+(network hosts, folders to read, watched/tag writes, CLI commands):
+
+```sh
+cp -r examples/plugins/hook-logger ~/.config/marquee/plugins/
+marquee plugins approve hook-logger
+```
+
+Plugins run sandboxed (no `io`, no `os.execute`, time and memory limits) on their
+own thread; a broken one is turned off and never stalls the app. Settings → Plugins
+in the app lists them. The API is in [docs/scripting.md](docs/scripting.md), with
+editor completion from [docs/marquee.d.lua](docs/marquee.d.lua).
 
 ## Using the app
 

@@ -6,8 +6,23 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
-### Planned
-- M7: Lua scripting / plugins — see [docs/scripting.md](docs/scripting.md).
+### Added
+- **Lua plugins** (M7, plugin API 1) — see [docs/scripting.md](docs/scripting.md):
+  - `crates/scripting`: Lua 5.4 compiled in (mlua), one sandboxed state per plugin on
+    a plugin host thread; memory and CPU limits, text-only `load`, `require` limited
+    to the plugin folder, HTTPS only to approved hosts.
+  - Event hooks: `scan_complete`, `item_added` (batched), `playback_start`,
+    `playback_progress` (every ~10 s, plus pause/resume/seek), `playback_stop`,
+    `watched` — from both the embedded and the external player.
+  - Metadata providers that run before or after TMDB; parser overrides for naming
+    schemes the built-in parser doesn't know; user tags; per-plugin storage;
+    plugin CLI commands.
+  - `marquee plugins [list|approve|enable|disable]`; Settings → Plugins in the app;
+    plugin warnings in the status line and `~/.local/state/marquee/plugins.log`.
+  - Examples in `examples/plugins/` and editor type stubs in `docs/marquee.d.lua`.
+- Database migrations 005 (`external_ids`, `source` columns) and 006 (`user_tags`,
+  `plugin_storage`).
+- `[plugins]` table in `config.toml`.
 
 ## [0.1.0] — first public release
 

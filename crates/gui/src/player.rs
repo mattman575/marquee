@@ -24,6 +24,7 @@ use eframe::egui;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use marquee_core::db;
+use marquee_core::hooks::SharedHooks;
 use marquee_core::player::{PlayRequest, Tracker, format_time};
 use marquee_core::rusqlite::Connection;
 
@@ -103,6 +104,7 @@ impl Embedded {
         gpa: Arc<GetProcFn>,
         db_path: PathBuf,
         mpv_args: &[String],
+        hooks: SharedHooks,
     ) -> Result<Self, String> {
         let mut opts: Vec<(String, String)> = vec![
             // The user's mpv.conf (subtitle/audio language, hwdec, profiles…)
@@ -150,7 +152,9 @@ impl Embedded {
             let (m, s, c) = (Arc::clone(&mpv), Arc::clone(&state), ctx.clone());
             std::thread::Builder::new()
                 .name("marquee-mpv-events".into())
-                .spawn(move || EventLoop { mpv: m, state: s, ctx: c, db_path, conn: None, session: None }.run(rx))
+                .spawn(move || {
+                    EventLoop { mpv: m, state: s, ctx: c, db_path, hooks, conn: None, session: None }.run(rx)
+                })
                 .map_err(|e| e.to_string())?
         };
         let video = Video {
@@ -256,6 +260,7 @@ struct EventLoop {
     state: Arc<Mutex<PlayState>>,
     ctx: egui::Context,
     db_path: PathBuf,
+    hooks: SharedHooks,
     conn: Option<Connection>,
     session: Option<Session>,
 }
@@ -317,6 +322,11 @@ impl EventLoop {
                     (st.audio, st.subs) = (audio, subs);
                 }
                 Event::Property { id, value } => self.property(id, value),
+                Event::Seek => {
+                    if let Some(s) = self.session.as_mut().filter(|s| s.entry.is_some()) {
+                        s.tracker.seeked();
+                    }
+                }
                 Event::EndFile { entry, reason, error } => {
                     let ours = self.session.as_ref().is_some_and(|s| s.entry == Some(entry));
                     if ours && reason != mpv::END_FILE_REDIRECT {
@@ -351,7 +361,10 @@ impl EventLoop {
         let _ = self.mpv.set("start", &start);
         let _ = self.mpv.set("force-media-title", &req.title);
         match self.mpv.command(&["loadfile", &req.source, "replace"]) {
-            Ok(()) => self.session = Some(Session { tracker: Tracker::new(req.target), title: req.title, entry: None }),
+            Ok(()) => {
+                let tracker = Tracker::new(req.target).with_hooks(self.hooks.clone(), &req.title, &req.source);
+                self.session = Some(Session { tracker, title: req.title, entry: None });
+            }
             Err(e) => {
                 let mut st = self.state();
                 st.active = false;
@@ -377,7 +390,12 @@ impl EventLoop {
                 st.duration = Some(d);
             }
             (OBS_DURATION, Value::None) => st.duration = None,
-            (OBS_PAUSE, Value::Flag(b)) => st.paused = b,
+            (OBS_PAUSE, Value::Flag(b)) => {
+                if let Some(s) = session {
+                    s.tracker.paused(b);
+                }
+                st.paused = b;
+            }
             (OBS_VOLUME, Value::Double(v)) => st.volume = v,
             (OBS_MUTE, Value::Flag(b)) => st.muted = b,
             (OBS_BUFFERING, Value::Flag(b)) => st.buffering = b,

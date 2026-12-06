@@ -9,6 +9,7 @@ mod images;
 mod mpv;
 mod player;
 mod player_ui;
+mod plugins;
 mod settings;
 mod shots;
 
