@@ -148,6 +148,9 @@ pub struct PluginsConfig {
     /// Plugin folder (default `~/.config/marquee/plugins`).
     #[serde(default)]
     pub dir: Option<PathBuf>,
+    /// The plugin theme the app uses (a `marquee.theme` name); none = built-in look.
+    #[serde(default)]
+    pub theme: Option<String>,
     /// `[plugins.<name>]` tables.
     #[serde(flatten)]
     pub entries: BTreeMap<String, PluginEntry>,
@@ -242,9 +245,11 @@ impl Permissions {
     }
 }
 
-/// A valid plugin name: 1–64 of `[a-z0-9-]`, not starting with `-`.
+/// A valid plugin name: 1–64 of `[a-z0-9-]`, not starting with `-`, and not one of
+/// the `[plugins]` table's own keys (`dir`, `theme`).
 pub fn valid_plugin_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
+        && !matches!(name, "dir" | "theme")
         && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -348,6 +353,7 @@ impl Config {
                 }
             }
         }
+        cfg.plugins.theme = cfg.plugins.theme.filter(|t| !t.trim().is_empty());
         cfg.tmdb_api_key = cfg.tmdb_api_key.filter(|k| !k.trim().is_empty());
         cfg.omdb_api_key = cfg.omdb_api_key.filter(|k| !k.trim().is_empty());
         Ok(cfg)
@@ -578,12 +584,17 @@ pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
             set_top_level(&mut lines, key, value.as_deref(), is_default);
         }
     }
+    let theme = new.plugins.theme.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    if old.plugins.theme.as_deref() != theme {
+        set_in_plugins_table(&mut lines, "theme", theme.map(|t| toml::Value::String(t.to_owned()).to_string()));
+    }
     let mut out = lines.join("\n");
     out.push('\n');
     let check = Config::parse(&out)?;
     let mut expect = new.clone();
     expect.libraries = old.libraries.clone();
     expect.plugins = old.plugins.clone();
+    expect.plugins.theme = theme.map(str::to_owned);
     expect.tmdb_api_key = expect.tmdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
     expect.omdb_api_key = expect.omdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
     expect.language = expect.language.trim().to_owned();
@@ -664,6 +675,43 @@ pub fn set_plugin(path: &Path, name: &str, enabled: Option<bool>, approved: Opti
         return Err(Error::Config("could not update the config file safely; edit it by hand".into()));
     }
     write_atomic(path, &out)
+}
+
+/// `[a.b]` -> "a.b" (None for `[[arrays]]` and non-headers).
+fn table_header(line: &str) -> Option<String> {
+    let t = line.split('#').next().unwrap_or("").trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.starts_with('[') {
+        return None;
+    }
+    Some(inner.split('.').map(|p| p.trim().trim_matches('"')).collect::<Vec<_>>().join("."))
+}
+
+/// Set (or with `None`, remove) `key = value` in the `[plugins]` table itself,
+/// adding the table at the end if there is none.
+fn set_in_plugins_table(lines: &mut Vec<String>, key: &str, value: Option<String>) {
+    let assigns = |l: &str| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
+    match lines.iter().position(|l| table_header(l).as_deref() == Some("plugins")) {
+        Some(start) => {
+            let end = (start + 1..lines.len()).find(|&j| lines[j].trim_start().starts_with('[')).unwrap_or(lines.len());
+            match ((start + 1..end).find(|&j| assigns(&lines[j])), value) {
+                (Some(j), Some(v)) => lines[j] = format!("{key} = {v}"),
+                (Some(j), None) => {
+                    lines.remove(j);
+                }
+                (None, Some(v)) => lines.insert(start + 1, format!("{key} = {v}")),
+                (None, None) => {}
+            }
+        }
+        None => {
+            if let Some(v) = value {
+                while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.pop();
+                }
+                lines.extend([String::new(), "[plugins]".into(), format!("{key} = {v}")]);
+            }
+        }
+    }
 }
 
 /// `key = value` in the top-level section (before the first `[table]`).
@@ -823,6 +871,33 @@ mod tests {
         assert!(!Permissions { commands: true, ..Default::default() }.covered_by(&a.approved));
         assert!(Config::parse("[plugins.Bad_Name]\n").is_err());
         assert!(Config::parse("[plugins.x]\nenabld = true\n").is_err(), "typos are reported");
+        assert!(!valid_plugin_name("theme") && !valid_plugin_name("dir"));
+    }
+
+    #[test]
+    fn theme_is_saved_in_the_plugins_table() {
+        let dir = std::env::temp_dir().join(format!("marquee-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "language = \"de-DE\"\n\n[plugins.amber]\nenabled = true\n").unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.plugins.theme = Some("Amber Night".into());
+        save_settings(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("[plugins]\ntheme = \"Amber Night\"\n"), "{text}");
+        let mut cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.plugins.theme.as_deref(), Some("Amber Night"));
+        assert!(cfg.plugins.entries["amber"].enabled);
+        cfg.plugins.theme = Some("Other".into());
+        save_settings(&path, &cfg).unwrap();
+        assert_eq!(Config::load(&path).unwrap().plugins.theme.as_deref(), Some("Other"));
+        cfg.plugins.theme = None;
+        save_settings(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("theme ="), "{text}");
+        assert_eq!(Config::load(&path).unwrap().plugins.theme, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

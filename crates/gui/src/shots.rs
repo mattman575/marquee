@@ -32,6 +32,10 @@ pub enum Step {
     /// MARQUEE_SCREENSHOTS_PLAYLISTS=1: the playlists tab, then its first playlist.
     PlaylistsGrid,
     OpenFirstPlaylist,
+    /// MARQUEE_SCREENSHOTS_PLUGINS=1: open plugin view N,
+    PluginView(usize),
+    /// then the movies tab with plugin filter N picked.
+    PluginFilter(usize),
     /// Scroll the open page down to this offset (points).
     Scroll(f32),
     /// M5 steps (MARQUEE_SCREENSHOTS_M5=1): type a search on the movies tab,
@@ -86,6 +90,22 @@ impl Shots {
                 || Step::EditSettings,
                 || Step::Quit,
             ];
+            return Some(Shots {
+                dir,
+                step: 0,
+                settled_frames: 0,
+                in_flight: None,
+                started: *crate::START.get_or_init(Instant::now),
+                first_library_frame: None,
+                names,
+                steps,
+                not_before: None,
+                waiting_for_end: false,
+            });
+        }
+        if std::env::var_os("MARQUEE_SCREENSHOTS_PLUGINS").is_some() {
+            let names = vec!["x0-movies", "x1-view", "x2-filter"];
+            let steps: Vec<fn() -> Step> = vec![|| Step::PluginView(0), || Step::PluginFilter(0), || Step::Quit];
             return Some(Shots {
                 dir,
                 step: 0,

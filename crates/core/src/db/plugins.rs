@@ -229,10 +229,21 @@ fn list_contains(col: &str, n: usize) -> String {
     format!("(', ' || LOWER(COALESCE({col}, '')) || ', ') LIKE '%, ' || LOWER(?{n}) || ', %'")
 }
 
-/// Movies with at least one present file.
+/// Movies with at least one present file (at most `limit`, default and max 10,000).
 pub fn movies(conn: &Connection, f: &MovieFilter) -> Result<Value> {
+    movies_up_to(conn, f, f.limit.unwrap_or(LIMIT_MAX).min(LIMIT_MAX))
+}
+
+/// Every movie with a present file, however many (for plugin filters).
+pub fn all_movies(conn: &Connection) -> Result<Value> {
+    movies_up_to(conn, &MovieFilter::default(), i64::MAX as usize)
+}
+
+fn movies_up_to(conn: &Connection, f: &MovieFilter, limit: usize) -> Result<Value> {
     let sql = format!(
-        "SELECT m.id, m.title, m.year, m.favorite, COALESCE(w.watched, 0), m.genres, m.rating, m.source, m.tmdb_id
+        "SELECT m.id, m.title, m.year, m.favorite, COALESCE(w.watched, 0), m.genres, m.rating, m.source, m.tmdb_id,
+                m.runtime_min, m.certification, m.keywords, m.language, m.rt_score, m.added_at,
+                (SELECT GROUP_CONCAT(t.tag, ', ') FROM user_tags t WHERE t.item_kind = 'movie' AND t.item_id = m.id)
          FROM movies m LEFT JOIN watch_state w ON w.movie_id = m.id
          WHERE EXISTS (SELECT 1 FROM files f WHERE f.movie_id = m.id AND f.missing = 0)
            AND (?1 IS NULL OR m.favorite = ?1)
@@ -244,7 +255,7 @@ pub fn movies(conn: &Connection, f: &MovieFilter) -> Result<Value> {
         list_contains("m.keywords", 3),
         list_contains("m.genres", 4),
     );
-    let limit = f.limit.unwrap_or(LIMIT_MAX).min(LIMIT_MAX) as i64;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![f.favorite, f.watched, f.tag, f.genre, limit], |r| {
         Ok(json!({
@@ -258,15 +269,32 @@ pub fn movies(conn: &Connection, f: &MovieFilter) -> Result<Value> {
             "rating": r.get::<_, Option<f64>>(6)?,
             "source": r.get::<_, String>(7)?,
             "tmdb_id": r.get::<_, Option<i64>>(8)?,
+            "runtime": r.get::<_, Option<i64>>(9)?,
+            "certification": r.get::<_, Option<String>>(10)?,
+            "keywords": split_list(r.get(11)?),
+            "language": r.get::<_, Option<String>>(12)?,
+            "rt_score": r.get::<_, Option<i64>>(13)?,
+            "added_at": r.get::<_, i64>(14)?,
+            "tags": split_list(r.get(15)?),
         }))
     })?;
     Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
 }
 
-/// Shows with at least one present episode file.
+/// Shows with at least one present episode file (at most `limit`, default and max 10,000).
 pub fn shows(conn: &Connection, favorite: Option<bool>, limit: Option<usize>) -> Result<Value> {
+    shows_up_to(conn, favorite, limit.unwrap_or(LIMIT_MAX).min(LIMIT_MAX))
+}
+
+/// Every show with a present episode file (for plugin filters).
+pub fn all_shows(conn: &Connection) -> Result<Value> {
+    shows_up_to(conn, None, i64::MAX as usize)
+}
+
+fn shows_up_to(conn: &Connection, favorite: Option<bool>, limit: usize) -> Result<Value> {
     let mut stmt = conn.prepare(
         "SELECT sh.id, sh.title, sh.year, sh.favorite, sh.genres, sh.status, sh.source, sh.tmdb_id, sh.folder_path,
+                (SELECT GROUP_CONCAT(t.tag, ', ') FROM user_tags t WHERE t.item_kind = 'show' AND t.item_id = sh.id),
                 (SELECT COUNT(*) FROM seasons se JOIN episodes e ON e.season_id = se.id
                  LEFT JOIN watch_state w ON w.episode_id = e.id
                  WHERE se.show_id = sh.id AND se.season_number > 0 AND COALESCE(w.watched, 0) = 0
@@ -279,7 +307,7 @@ pub fn shows(conn: &Connection, favorite: Option<bool>, limit: Option<usize>) ->
            AND (?1 IS NULL OR sh.favorite = ?1)
          ORDER BY sh.sort_title LIMIT ?2",
     )?;
-    let limit = limit.unwrap_or(LIMIT_MAX).min(LIMIT_MAX) as i64;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = stmt.query_map(params![favorite, limit], |r| {
         Ok(json!({
             "kind": "show",
@@ -292,7 +320,8 @@ pub fn shows(conn: &Connection, favorite: Option<bool>, limit: Option<usize>) ->
             "source": r.get::<_, String>(6)?,
             "tmdb_id": r.get::<_, Option<i64>>(7)?,
             "path": r.get::<_, Option<String>>(8)?,
-            "unwatched": r.get::<_, i64>(9)?,
+            "tags": split_list(r.get(9)?),
+            "unwatched": r.get::<_, i64>(10)?,
         }))
     })?;
     Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))

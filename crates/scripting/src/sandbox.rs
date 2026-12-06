@@ -36,6 +36,10 @@ pub const EVENT: Limits = Limits { cpu: Duration::from_millis(250), network: Dur
 pub const PARSER: Limits = Limits { cpu: Duration::from_millis(50), network: Duration::from_secs(5) };
 /// One provider call (search or details).
 pub const PROVIDER: Limits = Limits { cpu: Duration::from_secs(2), network: Duration::from_secs(120) };
+/// Listing one view's items (the user just opened it).
+pub const VIEW: Limits = Limits { cpu: Duration::from_secs(2), network: Duration::from_secs(30) };
+/// Running one filter over the whole library (all items together).
+pub const FILTER: Limits = Limits { cpu: Duration::from_secs(2), network: Duration::ZERO };
 /// A CLI command (the user is waiting for it and can press Ctrl+C).
 pub const COMMAND: Limits = Limits { cpu: Duration::from_secs(300), network: Duration::from_secs(1800) };
 

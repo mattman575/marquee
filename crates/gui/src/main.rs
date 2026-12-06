@@ -12,6 +12,7 @@ mod player_ui;
 mod plugins;
 mod settings;
 mod shots;
+mod theme;
 
 use std::path::PathBuf;
 

@@ -21,7 +21,8 @@ with Lua compiled in — no system Lua needed). A plugin is a folder:
 
 - Plugins can **react** (event hooks), **add metadata sources**, **fix naming**
   (parser overrides), **read the library** and make **limited writes** (watched
-  flags, user tags), and **add CLI commands**. Later: GUI views, filters, themes.
+  flags, user tags), **add CLI commands**, and add **grid views, filters and themes**
+  to the app.
 - A broken or slow plugin **never** crashes marquee, blocks startup, or freezes the UI.
 - Plugins are **sandboxed**: no `os.execute`, no `io`, no arbitrary file or network
   access. What they need, they declare; the user approves it once.
@@ -107,7 +108,8 @@ Each plugin gets **its own Lua state** with:
 - Limits: 64 MB of Lua memory per plugin; a hook (every 1000 instructions and on
   every function call, so `pcall` can't swallow it) enforces a **CPU time** limit
   per call: loading `init.lua` 1 s, event handlers 250 ms, parser calls 50 ms
-  each, provider calls 2 s, CLI commands 5 min. Time spent waiting on the network
+  each, provider calls 2 s, listing a view 2 s, a filter over the whole library
+  2 s (no network), CLI commands 5 min. Time spent waiting on the network
   is **not** counted: the Lua call is suspended while marquee does the request.
 - Network only through `marquee.http`, only to approved hosts (redirects are
   checked too, at most 5), HTTPS only, response size cap (10 MB), no cookies, no
@@ -314,12 +316,82 @@ warning); `marquee help` lists plugin commands under their plugin.
 A `marquee.d.lua` file with [LuaLS](https://luals.github.io) annotations ships in
 `docs/` for editor completion.
 
-### Later (GUI milestone)
+### In the app — views, filters, themes
 
-- `marquee.view{ name, icon, items = function() ... end }` — a sidebar entry
-  showing a filtered/sorted set of items.
-- `marquee.filter{ name, test = function(item) ... end }` — extra grid filters.
-- `marquee.theme{ accent = "#e5a00d", dark = true, ... }` — colours and spacing.
+None of these need a permission. Like everything else, they are registered while
+`init.lua` runs.
+
+**Views** are extra tabs next to Movies / Shows / Playlists, each a poster grid of
+the movies and shows a function returns, in its order:
+
+```lua
+marquee.view {
+  name = "Up next",                 -- tab label, 1–40 characters
+  icon = "»",                       -- optional, one character (see below)
+  kind = "movie",                   -- what bare ids mean (default "movie")
+  items = function()
+    local out = {}
+    for _, m in ipairs(marquee.library.movies { favorite = true, watched = false }) do
+      out[#out + 1] = m             -- library rows carry kind and id
+    end
+    out[#out + 1] = { kind = "show", id = 12 }   -- or say it yourself
+    out[#out + 1] = 42                            -- or a bare id of `kind`
+    return out
+  end,
+}
+```
+
+- `items` runs on the plugin thread when the tab is opened and again whenever the
+  library reloads (new files, watched changes); the old list stays on screen until
+  the new one arrives. The tab also has a **Refresh** button. At most 10,000
+  entries; ids that aren't in the library (or have no files) are skipped.
+- An error shows on the tab (and counts toward the plugin's error limit).
+- With many views or a narrow window, the tabs fold into one "Views" drop-down.
+- The app's font has few symbols (`» • ◊ ∞` and similar, no emoji); an `icon` it
+  can't draw is left out rather than shown as a box.
+
+**Filters** are extra choices under "More filters" on the Movies or Shows tab, and
+combine with search and the built-in filters:
+
+```lua
+marquee.filter {
+  name = "Under 100 minutes",
+  kind = "movie",                   -- or "show" (default "movie")
+  test = function(m) return m.runtime ~= nil and m.runtime < 100 end,
+}
+```
+
+- `test` gets every item once, as the same table `marquee.library.movies()` /
+  `shows()` returns (movies: `id, title, year, favorite, watched, genres, rating,
+  runtime, certification, keywords, language, rt_score, added_at, tags, source,
+  tmdb_id`; shows: `id, title, year, favorite, genres, status, unwatched, tags,
+  path, source, tmdb_id`). Anything but `nil`/`false` keeps the item.
+- The whole pass runs on the plugin thread (2 s of Lua time for all items, no
+  network), so typing in the search box stays instant: the app only keeps the ids
+  that passed. It runs again after the library reloads.
+
+**Themes** recolour the app. The user picks one in Settings → Plugins (saved as
+`[plugins] theme = "Amber"` in the config):
+
+```lua
+marquee.theme {
+  name = "Amber",                   -- unique; the first plugin (by folder name) keeps a name
+  dark = true,                      -- dark (default) or light base
+  accent = "#e5a00d",               -- buttons, selection, progress bars, badges
+  background = "#15130f",           -- the page; buttons and fields are derived from it
+  panel = "#1f1b15",                -- dialogs and menus
+  text = "#e8e2d6",
+  rounding = 8,                     -- corner radius in px, 0–24
+}
+```
+
+Colours are `"#rrggbb"` or `"#rgb"`; an invalid one is an error at load. Anything
+left out keeps marquee's own look. A theme is plain data: it keeps working even if
+its plugin is later turned off for errors. If the chosen theme's plugin isn't
+enabled, the app uses its own look.
+
+*(later)* richer views (sorting/grouping controls, custom card text) and theme
+fonts.
 
 ## How it fits into the code
 
@@ -335,6 +407,7 @@ crates/scripting/                  marquee-scripting: implements Hooks + Metadat
   src/sandbox.rs                   Lua state setup, stdlib allowlist, require, memory/time limits
   src/net.rs                       HTTPS client with the host allowlist
   src/api.rs                       the `marquee` table
+  src/ui.rs                        views, filters and themes (checked at registration)
   src/convert.rs                   events/queries into Lua, provider/parser results out of it
   src/host.rs                      PluginHost: plugin thread, request/event queue, error counting
   tests/host.rs                    fixture plugins (good, erroring, looping, over-asking)

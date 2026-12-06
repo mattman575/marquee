@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, RichText, ScrollArea, vec2};
 use marquee_core::config::{self, Config, Library, PlayerMode};
 
 use crate::backend::SettingsInfo;
-use crate::plugins::{PluginRow, Plugins};
+use crate::plugins::{PluginRow, Plugins, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -223,6 +223,7 @@ impl SettingsDialog {
         libraries: &[Library],
         counts: (usize, usize),
         plugins: Option<&[PluginRow]>,
+        themes: &[Theme],
     ) -> Option<SettingsAction> {
         let mut action = None;
         let modal = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
@@ -268,7 +269,7 @@ impl SettingsDialog {
                                 Section::Metadata => self.metadata(ui),
                                 Section::Playback => self.playback(ui),
                                 Section::Advanced => self.advanced(ui),
-                                Section::Plugins => self.plugins(ui, plugins),
+                                Section::Plugins => self.plugins(ui, plugins, themes),
                                 Section::About => self.about(ui, counts),
                             };
                             if a.is_some() {
@@ -502,7 +503,7 @@ impl SettingsDialog {
         None
     }
 
-    fn plugins(&mut self, ui: &mut egui::Ui, rows: Option<&[PluginRow]>) -> Option<SettingsAction> {
+    fn plugins(&mut self, ui: &mut egui::Ui, rows: Option<&[PluginRow]>, themes: &[Theme]) -> Option<SettingsAction> {
         if !Plugins::supported() {
             note(ui, "This build of marquee has no plugin support.");
             return None;
@@ -526,8 +527,13 @@ impl SettingsDialog {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&row.name).strong());
                         ui.label(RichText::new(&row.version).weak());
-                        let color =
-                            if row.ok { Color32::from_rgb(120, 200, 130) } else { Color32::from_rgb(230, 170, 90) };
+                        let dark = ui.visuals().dark_mode;
+                        let color = match (row.ok, dark) {
+                            (true, true) => Color32::from_rgb(120, 200, 130),
+                            (true, false) => Color32::from_rgb(30, 120, 50),
+                            (false, true) => Color32::from_rgb(230, 170, 90),
+                            (false, false) => Color32::from_rgb(170, 95, 0),
+                        };
                         ui.label(RichText::new(&row.status).color(color));
                     });
                     if !row.description.is_empty() {
@@ -539,6 +545,31 @@ impl SettingsDialog {
                 }
             }
         }
+        heading(ui, "Theme");
+        let current = self.draft.plugins.theme.clone();
+        let label = match &current {
+            None => "marquee (built in)".to_owned(),
+            Some(name) if themes.iter().any(|t| &t.name == name) => name.clone(),
+            Some(name) => format!("{name} (not available)"),
+        };
+        egui::ComboBox::from_id_salt("theme").selected_text(label).width(260.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut self.draft.plugins.theme, None, "marquee (built in)");
+            for t in themes {
+                ui.selectable_value(
+                    &mut self.draft.plugins.theme,
+                    Some(t.name.clone()),
+                    format!("{}  · {}", t.name, t.plugin),
+                );
+            }
+        });
+        if themes.is_empty() {
+            note(ui, "Plugins can add themes with marquee.theme{…}. None of the enabled plugins has one.");
+        } else if current.as_ref().is_some_and(|n| !themes.iter().any(|t| &t.name == n)) {
+            warn(ui, "The plugin with this theme is not enabled; marquee's own look is used.");
+        } else {
+            note(ui, "Applies when you save.");
+        }
+
         heading(ui, "Managing plugins");
         note(
             ui,

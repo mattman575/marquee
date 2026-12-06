@@ -18,6 +18,7 @@ use crate::host::{Level, Services};
 use crate::manifest::API_VERSION;
 use crate::net::NetPolicy;
 use crate::sandbox::Budget;
+use crate::ui::{self, FilterDef, Theme, ViewDef};
 
 /// What `marquee.has(name)` knows about.
 pub const FEATURES: &[&str] = &[
@@ -25,6 +26,9 @@ pub const FEATURES: &[&str] = &[
     "provider",
     "parser",
     "command",
+    "view",
+    "filter",
+    "theme",
     "log",
     "print",
     "http.get",
@@ -79,6 +83,9 @@ pub struct Registry {
     pub providers: Vec<ProviderDef>,
     pub parsers: Vec<ParserDef>,
     pub commands: Vec<CommandDef>,
+    pub views: Vec<ViewDef>,
+    pub filters: Vec<FilterDef>,
+    pub themes: Vec<Theme>,
 }
 
 /// One plugin's view of the world (stored in its Lua state).
@@ -219,6 +226,56 @@ pub fn install(lua: &Lua, plugin_ctx: Rc<PluginCtx>) -> mlua::Result<()> {
             let pattern = Regex::new(&pattern).map_err(|e| rt(format!("parser '{name}': bad pattern: {e}")))?;
             let parse: Function = t.get("parse").map_err(|_| rt(format!("parser '{name}' needs a parse function")))?;
             c.registry.borrow_mut().parsers.push(ParserDef { name, pattern, parse });
+            Ok(())
+        })?,
+    )?;
+    m.set(
+        "view",
+        lua.create_function(|lua, t: Table| {
+            let c = ctx(lua);
+            c.registering("view")?;
+            let name = ui::display_name(&t, "view").map_err(rt)?;
+            let kind = ui::kind_field(&t, &format!("view '{name}'")).map_err(rt)?;
+            let icon: Option<String> = t.get::<Option<String>>("icon")?.filter(|i| !i.trim().is_empty());
+            if icon.as_ref().is_some_and(|i| i.chars().count() > 4) {
+                return Err(rt(format!("view '{name}': icon is one emoji or symbol")));
+            }
+            let items: Function = t.get("items").map_err(|_| rt(format!("view '{name}' needs an items function")))?;
+            let mut reg = c.registry.borrow_mut();
+            if reg.views.iter().any(|v| v.name == name) {
+                return Err(rt(format!("view '{name}' registered twice")));
+            }
+            reg.views.push(ViewDef { name, icon, kind, items });
+            Ok(())
+        })?,
+    )?;
+    m.set(
+        "filter",
+        lua.create_function(|lua, t: Table| {
+            let c = ctx(lua);
+            c.registering("filter")?;
+            let name = ui::display_name(&t, "filter").map_err(rt)?;
+            let kind = ui::kind_field(&t, &format!("filter '{name}'")).map_err(rt)?;
+            let test: Function = t.get("test").map_err(|_| rt(format!("filter '{name}' needs a test function")))?;
+            let mut reg = c.registry.borrow_mut();
+            if reg.filters.iter().any(|f| f.name == name && f.kind == kind) {
+                return Err(rt(format!("filter '{name}' registered twice")));
+            }
+            reg.filters.push(FilterDef { name, kind, test });
+            Ok(())
+        })?,
+    )?;
+    m.set(
+        "theme",
+        lua.create_function(|lua, t: Table| {
+            let c = ctx(lua);
+            c.registering("theme")?;
+            let theme = ui::theme(&t, &c.name).map_err(rt)?;
+            let mut reg = c.registry.borrow_mut();
+            if reg.themes.iter().any(|th| th.name == theme.name) {
+                return Err(rt(format!("theme '{}' registered twice", theme.name)));
+            }
+            reg.themes.push(theme);
             Ok(())
         })?,
     )?;

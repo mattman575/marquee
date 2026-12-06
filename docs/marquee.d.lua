@@ -141,6 +141,30 @@
 ---@field help string?
 ---@field run fun(args: string[]): integer|boolean|nil  exit code (nil/true = 0, false = 1)
 
+---@class marquee.ViewEntry
+---@field kind "movie"|"show"
+---@field id integer
+
+---@class marquee.ViewDef
+---@field name string  tab label, 1–40 characters
+---@field icon string?  one character; left out if the app's font can't draw it
+---@field kind ("movie"|"show")?  what bare ids in the result mean; default "movie"
+---@field items fun(): (marquee.ViewEntry|integer|table)[]  library rows work as entries
+
+---@class marquee.FilterDef
+---@field name string  1–40 characters
+---@field kind ("movie"|"show")?  which tab it filters; default "movie"
+---@field test fun(item: table): any  item = a row as library.movies()/shows() returns; truthy keeps it
+
+---@class marquee.ThemeDef
+---@field name string  unique; picked in Settings > Plugins
+---@field dark boolean?  dark (default) or light base
+---@field accent string?  "#rrggbb" or "#rgb"
+---@field background string?
+---@field panel string?  dialogs and menus
+---@field text string?
+---@field rounding number?  corner radius in px, 0–24
+
 ---@class marquee.Response
 ---@field status integer
 ---@field headers table<string, string>  lower-case names
@@ -299,6 +323,18 @@ function marquee.provider(def) end
 
 ---@param def marquee.ParserDef
 function marquee.parser(def) end
+
+--- An extra grid tab in the app.
+---@param def marquee.ViewDef
+function marquee.view(def) end
+
+--- An extra choice under "More filters" on the Movies or Shows tab.
+---@param def marquee.FilterDef
+function marquee.filter(def) end
+
+--- A colour theme for the app.
+---@param def marquee.ThemeDef
+function marquee.theme(def) end
 
 --- Needs `commands = true`.
 ---@param def marquee.CommandDef

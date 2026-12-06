@@ -1,6 +1,7 @@
 //! The UI: a poster grid per tab and a detail page. Pure presentation — every
 //! byte of data arrives from `backend` or `images` over channels.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -9,17 +10,20 @@ use eframe::egui::{
 };
 use marquee_core::db::watch::WatchTarget;
 use marquee_core::images::{FANART_WIDTHS, POSTER_WIDTHS, STILL_WIDTHS, best_width};
-use marquee_core::model::{EpisodeDetail, FileRow, MovieDetail, PlaylistDetail, PlaylistRow, ShowDetail, WatchState};
+use marquee_core::model::{
+    EpisodeDetail, FileRow, MovieDetail, MovieRow, PlaylistDetail, PlaylistRow, ShowDetail, ShowRow, WatchState,
+};
 use marquee_core::player::format_time;
 use marquee_core::quality;
 
-use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, SyncJob, ToReader};
+use crate::backend::{Backend, FromBackend, Library, Overrides, PlayerSetup, PluginJob, SyncJob, ToReader};
 use crate::browse::{self, Browse, Filter, Sort};
 use crate::fix::{FixAction, FixDialog};
 use crate::folders::{FolderAction, FoldersDialog};
 use crate::images::{ImageLoader, Key, TextureCache};
 use crate::player::{Embedded, GetProcFn};
 use crate::player_ui::{self, PlayerUi};
+use crate::plugins::{PluginFilter, PluginUi, Theme, ViewItem};
 use crate::settings::{Section, SettingsAction, SettingsDialog};
 use crate::shots::{Shots, Step};
 use marquee_core::config::Library as LibraryFolder;
@@ -39,6 +43,22 @@ enum Tab {
     Movies,
     Shows,
     Playlists,
+    /// A plugin view (index into `PluginUi::views`).
+    View(usize),
+}
+
+/// One card of a plugin view.
+#[derive(Clone, Copy)]
+enum ViewRow {
+    Movie(usize),
+    Show(usize),
+}
+
+/// A plugin's answer for one library generation. `state` is None until the first
+/// answer; while a newer one is on its way the old answer stays on screen.
+struct Fetched<T> {
+    generation: u64,
+    state: Option<Result<T, String>>,
 }
 
 enum View {
@@ -50,6 +70,8 @@ enum View {
 
 /// Something a page asked for; carried out after drawing.
 enum Action {
+    /// Ask a plugin view for its items again.
+    RefreshView(String),
     Play {
         file_id: i64,
         from_start: bool,
@@ -108,8 +130,10 @@ enum NameTarget {
 
 /// Grid rows passing the current search/filter, cached until an input changes.
 struct Visible {
-    key: (Tab, Browse, u64),
+    key: (Tab, Browse, u64, u64),
     rows: Vec<usize>,
+    /// Plugin view tab: its cards.
+    mixed: Vec<ViewRow>,
     genres: Vec<String>,
     ratings: Vec<String>,
 }
@@ -203,6 +227,14 @@ pub struct MarqueeApp {
     settings_info: Option<crate::backend::SettingsInfo>,
     /// Installed plugins (None until they've loaded).
     plugin_rows: Option<Vec<crate::plugins::PluginRow>>,
+    /// Views, filters and themes from plugins.
+    plugin_ui: PluginUi,
+    view_items: HashMap<String, Fetched<Vec<ViewItem>>>,
+    filter_sets: HashMap<String, Fetched<HashSet<i64>>>,
+    /// Bumped when a plugin answer arrives (invalidates `visible`).
+    plugin_gen: u64,
+    /// The theme last applied (None = not yet; Some(None) = the built-in look).
+    applied_theme: Option<Option<Theme>>,
     settings: Option<SettingsDialog>,
     /// mpv options changed: recreate the built-in player before the next play.
     reset_player: bool,
@@ -250,6 +282,11 @@ impl MarqueeApp {
             folders: None,
             settings_info: None,
             plugin_rows: None,
+            plugin_ui: PluginUi::default(),
+            view_items: HashMap::new(),
+            filter_sets: HashMap::new(),
+            plugin_gen: 0,
+            applied_theme: None,
             settings: None,
             reset_player: false,
             shots: Shots::from_env(),
@@ -336,6 +373,34 @@ impl MarqueeApp {
                 }
                 FromBackend::Plugins(rows) => self.plugin_rows = Some(rows),
                 FromBackend::PluginMessage(msg) => self.status = msg,
+                FromBackend::PluginUi(ui) => {
+                    if let Tab::View(i) = self.tab
+                        && i >= ui.views.len()
+                    {
+                        self.tab = Tab::Movies;
+                    }
+                    self.plugin_ui = ui;
+                    self.plugin_gen += 1;
+                }
+                FromBackend::ViewItems { id, generation, result } => {
+                    if let Some(f) = self.view_items.get_mut(&id)
+                        && f.generation == generation
+                    {
+                        f.state = Some(result);
+                        self.plugin_gen += 1;
+                    }
+                }
+                FromBackend::FilterMatches { id, generation, result } => {
+                    if let Err(e) = &result {
+                        self.status = format!("Plugin filter failed: {e}");
+                    }
+                    if let Some(f) = self.filter_sets.get_mut(&id)
+                        && f.generation == generation
+                    {
+                        f.state = Some(result);
+                        self.plugin_gen += 1;
+                    }
+                }
                 FromBackend::KeyTest(result) => {
                     if let Some(d) = &mut self.settings {
                         d.key_result(result);
@@ -445,6 +510,10 @@ impl MarqueeApp {
 
     fn act(&mut self, action: Action) {
         match action {
+            Action::RefreshView(id) => {
+                self.view_items.remove(&id);
+                self.plugin_gen += 1;
+            }
             Action::Play { file_id, from_start } => {
                 if self.in_player || self.embedded_active() {
                     return;
@@ -560,27 +629,99 @@ impl MarqueeApp {
         match self.tab {
             Tab::Movies => 0,
             Tab::Shows => 1,
-            Tab::Playlists => 2,
+            // Views have no search/filters; they share the (unused) playlists slot.
+            Tab::Playlists | Tab::View(_) => 2,
+        }
+    }
+
+    /// Ask plugins for what the current tab needs: the open view's items, or the
+    /// picked filter's matches. Answers are per library generation, so a reload
+    /// (new files, watched changes) asks again.
+    fn request_plugin_data(&mut self) {
+        if self.library.is_none() || !matches!(self.view, View::Grid) {
+            return;
+        }
+        let generation = self.generation;
+        let job = match self.tab {
+            Tab::View(i) => self.plugin_ui.views.get(i).map(|v| (true, v.id.clone())),
+            Tab::Movies | Tab::Shows => self.browse[self.tab_index()].plugin_filter.clone().map(|id| (false, id)),
+            Tab::Playlists => None,
+        };
+        let Some((is_view, id)) = job else { return };
+        let stale = if is_view {
+            let f = self.view_items.entry(id.clone()).or_insert(Fetched { generation: u64::MAX, state: None });
+            std::mem::replace(&mut f.generation, generation) != generation
+        } else {
+            let f = self.filter_sets.entry(id.clone()).or_insert(Fetched { generation: u64::MAX, state: None });
+            std::mem::replace(&mut f.generation, generation) != generation
+        };
+        if stale {
+            self.backend.plugin_job(if is_view {
+                PluginJob::View { id, generation }
+            } else {
+                PluginJob::Filter { id, generation }
+            });
+        }
+    }
+
+    /// The cards of plugin view `i` that are in the library, in the plugin's order.
+    fn view_rows(&self, lib: &Library, i: usize) -> Vec<ViewRow> {
+        let Some(v) = self.plugin_ui.views.get(i) else { return Vec::new() };
+        let Some(Fetched { state: Some(Ok(items)), .. }) = self.view_items.get(&v.id) else { return Vec::new() };
+        let movies: HashMap<i64, usize> = lib.movies.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+        let shows: HashMap<i64, usize> = lib.shows.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+        items
+            .iter()
+            .filter_map(|it| {
+                if it.show {
+                    shows.get(&it.id).map(|&i| ViewRow::Show(i))
+                } else {
+                    movies.get(&it.id).map(|&i| ViewRow::Movie(i))
+                }
+            })
+            .collect()
+    }
+
+    /// Apply the theme picked in Settings (once its plugin has loaded).
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let name = self.settings_info.as_ref().and_then(|i| i.file.plugins.theme.as_deref());
+        let theme = name.and_then(|n| self.plugin_ui.themes.iter().find(|t| t.name == n)).cloned();
+        if self.applied_theme.as_ref() != Some(&theme) {
+            ctx.set_visuals(crate::theme::visuals(theme.as_ref()));
+            self.applied_theme = Some(theme);
         }
     }
 
     /// Rows of the current tab that pass its search/filter (recomputed only
     /// when the library, tab or browse settings change).
     fn refresh_visible(&mut self) {
+        self.request_plugin_data();
         let Some(lib) = &self.library else { return };
         let b = &self.browse[self.tab_index()];
-        let key = (self.tab, b.clone(), self.generation);
+        let key = (self.tab, b.clone(), self.generation, self.plugin_gen);
         if self.visible.as_ref().is_some_and(|v| v.key == key) {
             return;
         }
-        let (rows, genres, ratings) = match self.tab {
-            Tab::Movies => {
-                (browse::select(&lib.movies, b), browse::all_genres(&lib.movies), browse::all_ratings(&lib.movies))
+        // A plugin filter still being computed shows nothing rather than everything.
+        let nothing = HashSet::new();
+        let only = b.plugin_filter.as_ref().map(|id| match self.filter_sets.get(id) {
+            Some(Fetched { state: Some(Ok(set)), .. }) => set,
+            _ => &nothing,
+        });
+        let (rows, genres, ratings, mixed) = match self.tab {
+            Tab::Movies => (
+                browse::select_in(&lib.movies, b, only),
+                browse::all_genres(&lib.movies),
+                browse::all_ratings(&lib.movies),
+                Vec::new(),
+            ),
+            Tab::Shows => {
+                (browse::select_in(&lib.shows, b, only), browse::all_genres(&lib.shows), Vec::new(), Vec::new())
             }
-            Tab::Shows => (browse::select(&lib.shows, b), browse::all_genres(&lib.shows), Vec::new()),
-            Tab::Playlists => (Vec::new(), Vec::new(), Vec::new()),
+            Tab::Playlists => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Tab::View(i) => (Vec::new(), Vec::new(), Vec::new(), self.view_rows(lib, i)),
         };
-        self.visible = Some(Visible { key, rows, genres, ratings });
+        self.visible = Some(Visible { key, rows, mixed, genres, ratings });
     }
 
     fn open_movie(&mut self, id: i64) {
@@ -668,6 +809,45 @@ impl MarqueeApp {
         }
     }
 
+    /// Plugin views: one tab each, or a single drop-down when they'd crowd the bar.
+    fn view_tabs(&mut self, ui: &mut egui::Ui) {
+        if self.plugin_ui.views.is_empty() {
+            return;
+        }
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let labels: Vec<String> = self
+            .plugin_ui
+            .views
+            .iter()
+            .map(|v| {
+                // An icon the fonts can't draw would show as a box: leave it out.
+                match &v.icon {
+                    Some(icon) if ui.ctx().fonts_mut(|f| f.has_glyphs(&font, icon)) => format!("{icon} {}", v.name),
+                    _ => v.name.clone(),
+                }
+            })
+            .collect();
+        let needed: f32 = labels
+            .iter()
+            .map(|l| ui.ctx().fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), Color32::WHITE).size().x) + 20.0)
+            .sum();
+        if ui.available_width() - needed >= 640.0 {
+            for (i, label) in labels.into_iter().enumerate() {
+                ui.selectable_value(&mut self.tab, Tab::View(i), label).on_hover_text("A view from a plugin");
+            }
+            return;
+        }
+        let current = match self.tab {
+            Tab::View(i) => labels.get(i).cloned().unwrap_or_default(),
+            _ => "Views".to_owned(),
+        };
+        egui::ComboBox::from_id_salt("plugin-views").selected_text(current).show_ui(ui, |ui| {
+            for (i, label) in labels.into_iter().enumerate() {
+                ui.selectable_value(&mut self.tab, Tab::View(i), label);
+            }
+        });
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add_space(MARGIN - 8.0);
@@ -678,13 +858,16 @@ impl MarqueeApp {
                 ui.selectable_value(&mut self.tab, Tab::Movies, format!("Movies  {movies}"));
                 ui.selectable_value(&mut self.tab, Tab::Shows, format!("Shows  {shows}"));
                 ui.selectable_value(&mut self.tab, Tab::Playlists, format!("Playlists  {}", self.playlists.len()));
+                self.view_tabs(ui);
                 ui.add_space(16.0);
                 let i = self.tab_index();
-                if self.tab != Tab::Playlists {
+                if matches!(self.tab, Tab::Movies | Tab::Shows) {
+                    // Leave room for the buttons and status on the right.
+                    let width = (ui.available_width() - 400.0).clamp(120.0, 240.0);
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.browse[i].query)
                             .hint_text("Search titles, people  ( / )")
-                            .desired_width(240.0),
+                            .desired_width(width),
                     );
                     if std::mem::take(&mut self.focus_search) {
                         search.request_focus();
@@ -744,6 +927,7 @@ impl eframe::App for MarqueeApp {
         self.art.pixels_per_point = ctx.pixels_per_point();
         self.art.wants.clear();
         self.handle_messages(&ctx);
+        self.apply_theme(&ctx);
 
         if let Some(dialog) = &mut self.fix
             && let Some(a) = dialog.show(&ctx, &mut self.fix_seq)
@@ -758,9 +942,13 @@ impl eframe::App for MarqueeApp {
         }
         if let Some(dialog) = &mut self.settings {
             let counts = self.library.as_ref().map_or((0, 0), |l| (l.movies.len(), l.shows.len()));
-            if let Some(a) =
-                dialog.show(&ctx, self.libraries.as_deref().unwrap_or_default(), counts, self.plugin_rows.as_deref())
-            {
+            if let Some(a) = dialog.show(
+                &ctx,
+                self.libraries.as_deref().unwrap_or_default(),
+                counts,
+                self.plugin_rows.as_deref(),
+                &self.plugin_ui.themes,
+            ) {
                 match a {
                     SettingsAction::Save(cfg) => self.backend.send(ToReader::SaveSettings(cfg)),
                     SettingsAction::TestKey(key) => self.backend.send(ToReader::TestKey(key)),
@@ -820,7 +1008,7 @@ impl eframe::App for MarqueeApp {
                 (i.modifiers.command && i.key_pressed(KeyCode::F)) || (!typing && i.key_pressed(KeyCode::Slash))
             });
             if find && self.fix.is_none() {
-                if self.tab == Tab::Playlists {
+                if !matches!(self.tab, Tab::Movies | Tab::Shows) {
                     self.tab = Tab::Movies;
                 }
                 self.view = View::Grid;
@@ -869,6 +1057,53 @@ impl eframe::App for MarqueeApp {
                                 action = Some(Action::OpenPlaylist(id));
                             }
                         }
+                        View::Grid if matches!(self.tab, Tab::View(_)) => {
+                            let Tab::View(vi) = self.tab else { unreachable!() };
+                            let view = self.plugin_ui.views.get(vi);
+                            let mixed = self.visible.as_ref().map_or(&[][..], |v| &v.mixed[..]);
+                            let state = view.and_then(|v| self.view_items.get(&v.id)).and_then(|f| f.state.as_ref());
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(MARGIN);
+                                if let Some(v) = view {
+                                    ui.label(RichText::new(&v.name).size(16.0).strong());
+                                    if matches!(state, Some(Ok(_))) {
+                                        ui.label(RichText::new(format!("{} items", mixed.len())).weak());
+                                    }
+                                    if ui.small_button("Refresh").on_hover_text("Ask the plugin again").clicked() {
+                                        action = Some(Action::RefreshView(v.id.clone()));
+                                    }
+                                }
+                            });
+                            ui.add_space(2.0);
+                            match state {
+                                None => centered(ui, |ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Asking the plugin…").weak());
+                                }),
+                                Some(Err(e)) => centered(ui, |ui| {
+                                    ui.label(RichText::new("This view failed").size(18.0));
+                                    ui.label(RichText::new(e).weak());
+                                }),
+                                Some(Ok(_)) if mixed.is_empty() => centered(ui, |ui| {
+                                    ui.label(RichText::new("Nothing in this view").size(18.0));
+                                }),
+                                Some(Ok(_)) => {
+                                    let clicked = grid(ui, &mut self.art, &format!("view-{vi}"), mixed.len(), |i| {
+                                        let mut card = match mixed[i] {
+                                            ViewRow::Movie(m) => movie_card(&library.movies[m]),
+                                            ViewRow::Show(s) => show_card(&library.shows[s]),
+                                        };
+                                        card.id = i as i64; // movie and show ids can collide
+                                        card
+                                    });
+                                    open = clicked.and_then(|i| mixed.get(i as usize)).map(|row| match *row {
+                                        ViewRow::Movie(m) => (Tab::Movies, library.movies[m].id),
+                                        ViewRow::Show(s) => (Tab::Shows, library.shows[s].id),
+                                    });
+                                }
+                            }
+                        }
                         View::Grid => {
                             let tab_i = self.tab_index();
                             let total = if self.tab == Tab::Movies { library.movies.len() } else { library.shows.len() };
@@ -878,36 +1113,19 @@ impl eframe::App for MarqueeApp {
                                 .as_ref()
                                 .map_or((&empty.0, &empty.1, &empty.1), |v| (&v.rows, &v.genres, &v.ratings));
                             if total > 0 {
-                                filter_bar(ui, &mut self.browse[tab_i], genres, ratings, rows.len(), total);
+                                let shows = self.tab == Tab::Shows;
+                                let filters: Vec<&PluginFilter> =
+                                    self.plugin_ui.filters.iter().filter(|f| f.shows == shows).collect();
+                                let b = &mut self.browse[tab_i];
+                                let waiting = b.plugin_filter.as_ref().is_some_and(|id| {
+                                    self.filter_sets.get(id).is_none_or(|f| f.state.is_none())
+                                });
+                                filter_bar(ui, b, genres, ratings, &filters, waiting, rows.len(), total);
                             }
                             let clicked = match self.tab {
-                                Tab::Movies => grid(ui, &mut self.art, "movies", rows.len(), |i| {
-                                    let m = &library.movies[rows[i]];
-                                    let badge = match (m.watched, m.progress) {
-                                        (_, Some(p)) => Badge::Progress(p),
-                                        (true, None) => Badge::Watched,
-                                        _ => Badge::None,
-                                    };
-                                    Card {
-                                        id: m.id,
-                                        title: &m.title,
-                                        sub: meta_line(&[m.year.map(|y| y.to_string()), m.certification.clone(), m.rt_score.map(|r| format!("RT {r}%"))]),
-                                        poster: m.poster_cache.as_deref(),
-                                        badge,
-                                        favorite: m.favorite,
-                                    }
-                                }),
-                                Tab::Shows => grid(ui, &mut self.art, "shows", rows.len(), |i| {
-                                    let s = &library.shows[rows[i]];
-                                    let seasons = if s.season_count == 1 { "1 season".into() } else { format!("{} seasons", s.season_count) };
-                                    let sub = match s.year {
-                                        Some(y) => format!("{y} · {seasons}"),
-                                        None => seasons,
-                                    };
-                                    let badge = if s.unwatched_count == 0 { Badge::Watched } else { Badge::Unwatched(s.unwatched_count) };
-                                    Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge, favorite: s.favorite }
-                                }),
-                                Tab::Playlists => None,
+                                Tab::Movies => grid(ui, &mut self.art, "movies", rows.len(), |i| movie_card(&library.movies[rows[i]])),
+                                Tab::Shows => grid(ui, &mut self.art, "shows", rows.len(), |i| show_card(&library.shows[rows[i]])),
+                                Tab::Playlists | Tab::View(_) => None,
                             };
                             if let Some(id) = clicked {
                                 open = Some((self.tab, id));
@@ -978,7 +1196,7 @@ impl eframe::App for MarqueeApp {
                         Some((Tab::Movies, id)) => self.open_movie(id),
                         Some((Tab::Shows, id)) => self.open_show(id),
                         Some((Tab::Playlists, id)) => self.open_playlist(id),
-                        None => {}
+                        Some((Tab::View(_), _)) | None => {}
                     }
                     if let Some(a) = action {
                         self.act(a);
@@ -1006,7 +1224,24 @@ impl eframe::App for MarqueeApp {
             self.player_ui.pin_controls = true;
             let folders_ready =
                 self.folders.as_ref().is_none_or(|d| !d.busy) && self.settings.as_ref().is_none_or(|d| !d.is_saving());
+            // Plugin answers (and in plugin mode, the plugins themselves) have arrived.
+            let plugins_ready = (std::env::var_os("MARQUEE_SCREENSHOTS_PLUGINS").is_none()
+                || !self.plugin_ui.views.is_empty())
+                && match self.tab {
+                    Tab::View(i) => self
+                        .plugin_ui
+                        .views
+                        .get(i)
+                        .and_then(|v| self.view_items.get(&v.id))
+                        .is_some_and(|f| f.state.is_some()),
+                    Tab::Movies | Tab::Shows => self.browse[usize::from(self.tab == Tab::Shows)]
+                        .plugin_filter
+                        .as_ref()
+                        .is_none_or(|id| self.filter_sets.get(id).is_some_and(|f| f.state.is_some())),
+                    Tab::Playlists => true,
+                };
             let ready = folders_ready
+                && plugins_ready
                 && self.library.is_some()
                 && (art_settled || self.in_player)
                 && view_ready
@@ -1029,6 +1264,12 @@ impl eframe::App for MarqueeApp {
                     }
                 }
                 Some(Step::WaitEnd) => {}
+                Some(Step::PluginView(i)) => self.tab = Tab::View(i),
+                Some(Step::PluginFilter(i)) => {
+                    self.tab = Tab::Movies;
+                    self.browse[0].plugin_filter =
+                        self.plugin_ui.filters.iter().filter(|f| !f.shows).nth(i).map(|f| f.id.clone());
+                }
                 Some(Step::OpenFolders) => {
                     let mut d = FoldersDialog::new(true);
                     if let Some(dir) = std::env::var_os("MARQUEE_SCREENSHOTS_FOLDER") {
@@ -1139,7 +1380,17 @@ fn detail_state(view: &View) -> Option<bool> {
 // ---------------------------------------------------------------- grid
 
 /// Filter / genre / sort controls above the grid.
-fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], ratings: &[String], shown: usize, total: usize) {
+#[allow(clippy::too_many_arguments)]
+fn filter_bar(
+    ui: &mut egui::Ui,
+    b: &mut Browse,
+    genres: &[String],
+    ratings: &[String],
+    plugin_filters: &[&PluginFilter],
+    waiting: bool,
+    shown: usize,
+    total: usize,
+) {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(MARGIN);
@@ -1167,6 +1418,22 @@ fn filter_bar(ui: &mut egui::Ui, b: &mut Browse, genres: &[String], ratings: &[S
                         ui.selectable_value(&mut b.rated, Some(r.clone()), r);
                     }
                 });
+        }
+        if !plugin_filters.is_empty() {
+            let current = b.plugin_filter.as_ref().and_then(|id| plugin_filters.iter().find(|f| &f.id == id));
+            egui::ComboBox::from_id_salt("plugin-filter")
+                .selected_text(current.map_or("More filters".to_owned(), |f| f.name.clone()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut b.plugin_filter, None, "No plugin filter");
+                    for f in plugin_filters {
+                        ui.selectable_value(&mut b.plugin_filter, Some(f.id.clone()), &f.name);
+                    }
+                })
+                .response
+                .on_hover_text("Filters added by plugins");
+            if waiting {
+                ui.spinner();
+            }
         }
         egui::ComboBox::from_id_salt("sort").selected_text(format!("Sort: {}", b.sort.label())).show_ui(ui, |ui| {
             for s in Sort::ALL {
@@ -1258,6 +1525,36 @@ fn card(ui: &mut egui::Ui, art: &mut Art, poster_size: Vec2, c: &Card<'_>) -> bo
     let text2 = text.translate(vec2(0.0, 17.0));
     ui.put(text2, egui::Label::new(RichText::new(sub).weak().size(12.0)).truncate().selectable(false));
     resp.clicked()
+}
+
+fn movie_card(m: &MovieRow) -> Card<'_> {
+    let badge = match (m.watched, m.progress) {
+        (_, Some(p)) => Badge::Progress(p),
+        (true, None) => Badge::Watched,
+        _ => Badge::None,
+    };
+    Card {
+        id: m.id,
+        title: &m.title,
+        sub: meta_line(&[
+            m.year.map(|y| y.to_string()),
+            m.certification.clone(),
+            m.rt_score.map(|r| format!("RT {r}%")),
+        ]),
+        poster: m.poster_cache.as_deref(),
+        badge,
+        favorite: m.favorite,
+    }
+}
+
+fn show_card(s: &ShowRow) -> Card<'_> {
+    let seasons = if s.season_count == 1 { "1 season".into() } else { format!("{} seasons", s.season_count) };
+    let sub = match s.year {
+        Some(y) => format!("{y} · {seasons}"),
+        None => seasons,
+    };
+    let badge = if s.unwatched_count == 0 { Badge::Watched } else { Badge::Unwatched(s.unwatched_count) };
+    Card { id: s.id, title: &s.title, sub, poster: s.poster_cache.as_deref(), badge, favorite: s.favorite }
 }
 
 fn accent(ui: &egui::Ui) -> Color32 {

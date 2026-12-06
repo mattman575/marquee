@@ -19,10 +19,15 @@ All notable changes are listed here. The format follows
     plugin CLI commands.
   - `marquee plugins [list|approve|enable|disable]`; Settings → Plugins in the app;
     plugin warnings in the status line and `~/.local/state/marquee/plugins.log`.
-  - Examples in `examples/plugins/` and editor type stubs in `docs/marquee.d.lua`.
+  - In the app: plugin **views** (extra grid tabs), **filters** ("More filters" on
+    the Movies/Shows tabs, evaluated on the plugin thread) and **themes** (picked in
+    Settings → Plugins, saved as `[plugins] theme`).
+  - Examples in `examples/plugins/` (`hook-logger`, `anilist-provider`,
+    `collections`) and editor type stubs in `docs/marquee.d.lua`.
 - Database migrations 005 (`external_ids`, `source` columns) and 006 (`user_tags`,
   `plugin_storage`).
-- `[plugins]` table in `config.toml`.
+- `[plugins]` table in `config.toml` (`theme`, plus one table per plugin).
+- README screenshots (`docs/screenshots/`).
 
 ## [0.1.0] — first public release
 

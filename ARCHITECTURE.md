@@ -106,8 +106,9 @@ plugin off until restart.
 
 `app.rs` is pure presentation: every byte of data arrives over channels.
 `browse.rs` filters and sorts the loaded rows in memory (no DB round-trip per
-keystroke). `plugins.rs` wraps the plugin host (a stub without the `scripting`
-feature). `player.rs` drives libmpv's OpenGL render API (`dlopen`ed on first
+keystroke); a plugin filter contributes only a set of ids computed on the plugin
+thread. `plugins.rs` wraps the plugin host (a stub without the `scripting`
+feature); `theme.rs` turns a plugin theme into egui visuals. `player.rs` drives libmpv's OpenGL render API (`dlopen`ed on first
 Play); `player_ui.rs` draws the controls.
 
 ## Threading model (GUI)
@@ -124,6 +125,8 @@ Play); `player_ui.rs` draws the controls.
  image decode pool (≤4)    WebP → RGBA, handed to the UI as textures (LRU of 300)
  plugin host thread        all plugin Lua (own connection); started by the reader thread,
                            loads in the background; sync waits for it before scanning
+ plugin UI thread          lists plugins, asks for view items / filter matches, so
+                           neither the UI nor the reader waits on Lua
  player thread             one per external mpv session (own connection for progress)
  libmpv                    its own threads; the embedded player saves progress
                            through its own connection

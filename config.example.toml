@@ -33,6 +33,9 @@ tmdb_api_key = ""
 # off until enabled here, and only get the permissions you approve:
 #   marquee plugins                   list plugins, their state and what they ask for
 #   marquee plugins approve <name>    approve what it asks for, and enable it
+# [plugins]
+# theme = "Amber"                     # a plugin theme (Settings > Plugins)
+#
 # [plugins.hook-logger]
 # enabled = true
 # settings = { verbose = true }

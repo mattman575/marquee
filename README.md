@@ -12,7 +12,35 @@ mpv window — remembering where you stopped.
 **Core rule:** startup reads only the local database. The network is used only for
 new or unmatched items; a background scan diffs disk against the database.
 
-> Screenshots: _coming soon_ (`docs/screenshots/`).
+![The movie grid](docs/screenshots/movies.webp)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/movie.webp" alt="A movie's page"></td>
+    <td><img src="docs/screenshots/show.webp" alt="A show's page with its episodes"></td>
+  </tr>
+  <tr>
+    <td align="center">A movie</td>
+    <td align="center">A show, with next-up and watched episodes</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/plugin-view.webp" alt="An &quot;Up next&quot; tab added by a plugin"></td>
+    <td><img src="docs/screenshots/theme-amber.webp" alt="The Amber theme with a plugin filter"></td>
+  </tr>
+  <tr>
+    <td align="center">A plugin view: an extra "Up next" tab</td>
+    <td align="center">Plugin theme "Amber" and filter "Under 100 minutes"</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/theme-paper-settings.webp" alt="Settings, Plugins section, with the light Paper theme"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">Settings → Plugins, with the light "Paper" theme</td>
+  </tr>
+</table>
+
+<sub>The titles and artwork are made up for these screenshots; the plugin tabs,
+filter and themes come from <a href="examples/plugins/collections"><code>examples/plugins/collections</code></a>.</sub>
 
 ## Features
 
@@ -36,7 +64,8 @@ new or unmatched items; a background scan diffs disk against the database.
 - **CLI** for everything headless: scan, match, list, play, fix, watch.
 - **Lua plugins** (sandboxed, opt-in, with permissions you approve): react to
   scans and playback, add metadata sources, teach the scanner new naming schemes,
-  tag items, add CLI commands. See [docs/scripting.md](docs/scripting.md).
+  tag items, add CLI commands, and add grid tabs, filters and themes to the app.
+  See [docs/scripting.md](docs/scripting.md).
 - **Settings screen** for every config option; the config file stays hand-editable.
 
 ## Status / roadmap
@@ -49,7 +78,7 @@ new or unmatched items; a background scan diffs disk against the database.
 - [x] **M6** — embedded libmpv; settings screen; movie details, favorites, playlists
 - [x] **M7** — Lua plugins: event hooks, metadata providers, parser overrides, user
   tags, CLI commands ([docs/scripting.md](docs/scripting.md))
-- [ ] Later: plugin-defined sidebar views/filters and theming in the GUI.
+- [x] Plugin views, filters and themes in the app
 
 ## Install / build
 
@@ -185,7 +214,9 @@ marquee plugins approve hook-logger
 
 Plugins run sandboxed (no `io`, no `os.execute`, time and memory limits) on their
 own thread; a broken one is turned off and never stalls the app. Settings → Plugins
-in the app lists them. The API is in [docs/scripting.md](docs/scripting.md), with
+in the app lists them and picks a plugin theme. Try
+[`examples/plugins/collections`](examples/plugins/collections) for views, filters and
+two themes. The API is in [docs/scripting.md](docs/scripting.md), with
 editor completion from [docs/marquee.d.lua](docs/marquee.d.lua).
 
 ## Using the app

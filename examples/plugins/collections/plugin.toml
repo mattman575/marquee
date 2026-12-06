@@ -1,0 +1,5 @@
+name = "collections"
+version = "1.0.0"
+api_version = 1
+author = "marquee"
+description = "Extra grid tabs and filters, and two themes — an example of marquee.view, .filter and .theme"

@@ -2,6 +2,8 @@
 //! backend already loaded — no DB round-trip, so typing filters instantly. The
 //! result (a list of row indices) is cached by the app until an input changes.
 
+use std::collections::HashSet;
+
 use marquee_core::model::{MovieRow, ShowRow};
 use marquee_core::parse::clean::normalize;
 
@@ -68,6 +70,8 @@ pub struct Browse {
     pub tag: Option<String>,
     /// Age rating ("PG-13").
     pub rated: Option<String>,
+    /// A plugin filter's id (the plugin decides which items pass).
+    pub plugin_filter: Option<String>,
     pub sort: Sort,
 }
 
@@ -78,6 +82,7 @@ impl Browse {
             && self.genre.is_none()
             && self.tag.is_none()
             && self.rated.is_none()
+            && self.plugin_filter.is_none()
     }
 }
 
@@ -90,6 +95,7 @@ pub enum Seen {
 
 /// The fields filtering/sorting looks at, borrowed from a movie or show row.
 pub struct Entry<'a> {
+    pub id: i64,
     pub title: &'a str,
     pub original_title: Option<&'a str>,
     pub year: Option<u16>,
@@ -108,6 +114,7 @@ pub struct Entry<'a> {
 impl<'a> From<&'a MovieRow> for Entry<'a> {
     fn from(m: &'a MovieRow) -> Self {
         Entry {
+            id: m.id,
             title: &m.title,
             original_title: m.original_title.as_deref(),
             year: m.year,
@@ -132,6 +139,7 @@ impl<'a> From<&'a MovieRow> for Entry<'a> {
 impl<'a> From<&'a ShowRow> for Entry<'a> {
     fn from(s: &'a ShowRow) -> Self {
         Entry {
+            id: s.id,
             title: &s.title,
             original_title: s.original_title.as_deref(),
             year: s.year,
@@ -267,13 +275,24 @@ fn matches(e: &Entry<'_>, b: &Browse, words: &[String]) -> bool {
 
 /// Indices into `items` that pass `b`, in `b.sort` order. `items` must already
 /// be in title order (as the backend returns them); sorts are stable.
+#[cfg(test)]
 pub fn select<'a, T: 'a>(items: &'a [T], b: &Browse) -> Vec<usize>
+where
+    &'a T: Into<Entry<'a>>,
+{
+    select_in(items, b, None)
+}
+
+/// Like `select`, keeping only ids in `only` (a plugin filter's matches).
+pub fn select_in<'a, T: 'a>(items: &'a [T], b: &Browse, only: Option<&HashSet<i64>>) -> Vec<usize>
 where
     &'a T: Into<Entry<'a>>,
 {
     let words: Vec<String> = fold(&b.query).split(' ').filter(|w| !w.is_empty()).map(str::to_owned).collect();
     let entries: Vec<Entry<'a>> = items.iter().map(Into::into).collect();
-    let mut idx: Vec<usize> = (0..entries.len()).filter(|&i| matches(&entries[i], b, &words)).collect();
+    let mut idx: Vec<usize> = (0..entries.len())
+        .filter(|&i| only.is_none_or(|o| o.contains(&entries[i].id)) && matches(&entries[i], b, &words))
+        .collect();
     match b.sort {
         Sort::Title => {}
         Sort::Year => idx.sort_by_key(|&i| std::cmp::Reverse(entries[i].year)),
@@ -373,5 +392,14 @@ mod tests {
         assert_eq!(all_ratings(&l), vec!["PG-13", "R"]);
         assert_eq!(select(&l, &q("natalie")), vec![2], "cast is searchable");
         assert_eq!(select(&l, &q("besson")), vec![2], "director is searchable");
+    }
+
+    #[test]
+    fn plugin_filter_keeps_only_its_ids() {
+        let l = lib();
+        let only: HashSet<i64> = [l[0].id, l[2].id].into_iter().collect();
+        assert_eq!(select_in(&l, &Browse::default(), Some(&only)), vec![0, 2]);
+        assert_eq!(select_in(&l, &Browse::default(), Some(&HashSet::new())), Vec::<usize>::new());
+        assert!(!Browse { plugin_filter: Some("p/movie/x".into()), ..Default::default() }.is_default());
     }
 }

@@ -24,6 +24,7 @@ use crate::convert;
 use crate::manifest::{self, Found, Manifest, Status};
 use crate::net::NetPolicy;
 use crate::sandbox::{self, Budget, Limits};
+use crate::ui::{self, FilterDef, ItemRef, Theme, UiKind, ViewDef};
 
 /// Events waiting for plugins; past this, the oldest progress events are dropped.
 const QUEUE_MAX: usize = 10_000;
@@ -136,6 +137,40 @@ pub struct PluginReport {
     pub commands: Vec<String>,
     /// Events it listens to.
     pub events: Vec<String>,
+    /// Registered view names.
+    pub views: Vec<String>,
+    /// Registered filter names.
+    pub filters: Vec<String>,
+    /// Registered theme names.
+    pub themes: Vec<String>,
+}
+
+/// A plugin view (an extra grid tab in the app).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewInfo {
+    /// Unique id: "plugin/name".
+    pub id: String,
+    /// Tab label.
+    pub name: String,
+    /// Optional emoji or symbol before the name.
+    pub icon: Option<String>,
+    /// The plugin it belongs to.
+    pub plugin: String,
+    at: (usize, usize),
+}
+
+/// A plugin filter (an extra choice in the grid's filter bar).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterInfo {
+    /// Unique id: "plugin/kind/name".
+    pub id: String,
+    /// Label.
+    pub name: String,
+    /// Which tab it filters.
+    pub kind: UiKind,
+    /// The plugin it belongs to.
+    pub plugin: String,
+    at: (usize, usize),
 }
 
 /// A plugin CLI command.
@@ -157,6 +192,8 @@ enum Request {
     Search { at: (usize, usize), query: Query, reply: Sender<Result<Vec<Candidate>, ProviderError>> },
     Details { at: (usize, usize), kind: ItemKind, id: String, reply: Sender<Result<Details, ProviderError>> },
     Command { at: (usize, usize), args: Vec<String>, reply: Sender<Result<i32, String>> },
+    View { at: (usize, usize), reply: Sender<Result<Vec<ItemRef>, String>> },
+    Filter { at: (usize, usize), reply: Sender<Result<Vec<i64>, String>> },
 }
 
 #[derive(Default)]
@@ -190,6 +227,9 @@ struct Snapshot {
     commands: Vec<CommandInfo>,
     events: HashSet<String>,
     fingerprint: String,
+    views: Vec<ViewInfo>,
+    filters: Vec<FilterInfo>,
+    themes: Vec<Theme>,
 }
 
 struct Shared {
@@ -321,6 +361,41 @@ impl PluginHost {
             return Some(Err("plugins are shutting down".into()));
         }
         Some(rx.recv().unwrap_or_else(|_| Err("the plugin host stopped".into())))
+    }
+
+    /// Plugin views, in plugin order.
+    pub fn views(&self) -> Vec<ViewInfo> {
+        self.shared.snap().views.clone()
+    }
+
+    /// Plugin filters, in plugin order.
+    pub fn filters(&self) -> Vec<FilterInfo> {
+        self.shared.snap().filters.clone()
+    }
+
+    /// Plugin themes (names are unique; the first plugin to use a name keeps it).
+    pub fn themes(&self) -> Vec<Theme> {
+        self.shared.snap().themes.clone()
+    }
+
+    /// Run view `id`'s `items` function.
+    pub fn view_items(&self, id: &str) -> Result<Vec<ItemRef>, String> {
+        let at = self.shared.snap().views.iter().find(|v| v.id == id).map(|v| v.at).ok_or("no such view")?;
+        let (tx, rx) = mpsc::channel();
+        if !self.shared.push_request(Request::View { at, reply: tx }) {
+            return Err("plugins are shutting down".into());
+        }
+        rx.recv().unwrap_or_else(|_| Err("the plugin host stopped".into()))
+    }
+
+    /// Ids of the movies (or shows) that pass filter `id`.
+    pub fn filter_matches(&self, id: &str) -> Result<Vec<i64>, String> {
+        let at = self.shared.snap().filters.iter().find(|f| f.id == id).map(|f| f.at).ok_or("no such filter")?;
+        let (tx, rx) = mpsc::channel();
+        if !self.shared.push_request(Request::Filter { at, reply: tx }) {
+            return Err("plugins are shutting down".into());
+        }
+        rx.recv().unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
 
     /// Deliver what's still queued, then stop (waits at most `timeout`).
@@ -488,6 +563,9 @@ struct Plugin {
     providers: Vec<ProviderDef>,
     parsers: Vec<ParserDef>,
     commands: Vec<CommandDef>,
+    views: Vec<ViewDef>,
+    filters: Vec<FilterDef>,
+    themes: Vec<Theme>,
     errors: u32,
     off: bool,
     report: usize,
@@ -566,6 +644,9 @@ fn run(shared: &Arc<Shared>, opts: HostOptions) {
             parsers: Vec::new(),
             commands: Vec::new(),
             events: Vec::new(),
+            views: Vec::new(),
+            filters: Vec::new(),
+            themes: Vec::new(),
         };
         if found.status == Status::Ready {
             match load(&found, &opts, &services, reports.len()) {
@@ -662,6 +743,9 @@ fn publish(shared: &Shared, plugins: &[Plugin], reports: &mut [PluginReport], fi
             let mut ev: Vec<String> = p.handlers.iter().map(|(e, _)| e.clone()).collect();
             ev.dedup();
             r.events = ev;
+            r.views = p.views.iter().map(|d| d.name.clone()).collect();
+            r.filters = p.filters.iter().map(|d| d.name.clone()).collect();
+            r.themes = p.themes.iter().map(|d| d.name.clone()).collect();
         }
     }
     let on = || plugins.iter().enumerate().filter(|(_, p)| !p.off);
@@ -695,6 +779,38 @@ fn publish(shared: &Shared, plugins: &[Plugin], reports: &mut [PluginReport], fi
         })
         .collect();
     snap.events = on().flat_map(|(_, p)| p.handlers.iter().map(|(e, _)| e.clone())).collect();
+    snap.views = on()
+        .flat_map(|(i, p)| {
+            p.views.iter().enumerate().map(move |(j, v)| ViewInfo {
+                id: format!("{}/{}", p.name, v.name),
+                name: v.name.clone(),
+                icon: v.icon.clone(),
+                plugin: p.name.clone(),
+                at: (i, j),
+            })
+        })
+        .collect();
+    snap.filters = on()
+        .flat_map(|(i, p)| {
+            p.filters.iter().enumerate().map(move |(j, f)| FilterInfo {
+                id: format!("{}/{}/{}", p.name, f.kind.as_str(), f.name),
+                name: f.name.clone(),
+                kind: f.kind,
+                plugin: p.name.clone(),
+                at: (i, j),
+            })
+        })
+        .collect();
+    if first {
+        // Themes are plain data: they stay usable even if their plugin is turned off.
+        let mut themes: Vec<Theme> = Vec::new();
+        for t in on().flat_map(|(_, p)| p.themes.iter()) {
+            if !themes.iter().any(|x| x.name == t.name) {
+                themes.push(t.clone());
+            }
+        }
+        snap.themes = themes;
+    }
     if first {
         // Which plugin parsers read the files: changing it re-parses libraries once.
         // (Fixed at load: a parser turned off later doesn't trigger a re-parse.)
@@ -750,6 +866,9 @@ fn load(found: &Found, opts: &HostOptions, services: &Rc<Services>, report: usiz
         providers: Vec::new(),
         parsers: Vec::new(),
         commands: Vec::new(),
+        views: Vec::new(),
+        filters: Vec::new(),
+        themes: Vec::new(),
         errors: 0,
         off: false,
         report,
@@ -763,6 +882,9 @@ fn load(found: &Found, opts: &HostOptions, services: &Rc<Services>, report: usiz
     plugin.providers = reg.providers;
     plugin.parsers = reg.parsers;
     plugin.commands = reg.commands;
+    plugin.views = reg.views;
+    plugin.filters = reg.filters;
+    plugin.themes = reg.themes;
     plugin.errors = 0;
     services.log(&m.name, Level::Debug, &format!("loaded {} {}", m.name, m.version));
     Ok(plugin)
@@ -844,6 +966,52 @@ fn handle_request(plugins: &mut [Plugin], services: &Services, req: Request) {
                             convert::details(lua, v).map_err(mlua::Error::runtime)
                         })
                         .map_err(ProviderError::Failed)
+                    }
+                },
+            };
+            let _ = reply.send(r);
+        }
+        Request::View { at, reply } => {
+            let r = match plugin_at(plugins, at) {
+                None => Err("the plugin was turned off after errors".into()),
+                Some(p) => match p.views.get(at.1) {
+                    None => Err("no such view".into()),
+                    Some(def) => {
+                        let (items, kind, what) = (def.items.clone(), def.kind, format!("view {}", def.name));
+                        p.call(services, sandbox::VIEW, &what, |_| {
+                            let v: Value = items.call(())?;
+                            ui::view_items(v, kind).map_err(mlua::Error::runtime)
+                        })
+                    }
+                },
+            };
+            let _ = reply.send(r);
+        }
+        Request::Filter { at, reply } => {
+            let r = match plugin_at(plugins, at) {
+                None => Err("the plugin was turned off after errors".into()),
+                Some(p) => match p.filters.get(at.1) {
+                    None => Err("no such filter".into()),
+                    Some(def) => {
+                        let (test, kind, what) = (def.test.clone(), def.kind, format!("filter {}", def.name));
+                        let rows = services.with_db(|c| match kind {
+                            UiKind::Movie => marquee_core::db::plugins::all_movies(c),
+                            UiKind::Show => marquee_core::db::plugins::all_shows(c),
+                        });
+                        match rows {
+                            Err(e) => Err(e.to_string()),
+                            Ok(rows) => p.call(services, sandbox::FILTER, &what, |lua| {
+                                let mut out = Vec::new();
+                                for row in rows.as_array().map_or(&[][..], Vec::as_slice) {
+                                    let id = row["id"].as_i64().unwrap_or_default();
+                                    let v: Value = test.call(convert::to_lua(lua, row)?)?;
+                                    if ui::truthy(&v) {
+                                        out.push(id);
+                                    }
+                                }
+                                Ok(out)
+                            }),
+                        }
                     }
                 },
             };

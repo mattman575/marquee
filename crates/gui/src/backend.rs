@@ -28,7 +28,7 @@ use marquee_core::scanner;
 use marquee_core::watcher;
 use marquee_meta::{Ctx, Event, Hit, Outcome};
 
-use crate::plugins::{PluginRow, Plugins};
+use crate::plugins::{PluginRow, PluginUi, Plugins, ViewItem};
 
 #[derive(Debug, Default)]
 pub struct Library {
@@ -99,6 +99,20 @@ pub enum FromBackend {
     Plugins(Vec<PluginRow>),
     /// A plugin warning or error, for the status line.
     PluginMessage(String),
+    /// Plugin views, filters and themes (once plugins have loaded).
+    PluginUi(PluginUi),
+    /// The items of a plugin view, for library generation `generation`.
+    ViewItems {
+        id: String,
+        generation: u64,
+        result: Result<Vec<ViewItem>, String>,
+    },
+    /// The ids passing a plugin filter, for library generation `generation`.
+    FilterMatches {
+        id: String,
+        generation: u64,
+        result: Result<std::collections::HashSet<i64>, String>,
+    },
     Error(String),
 }
 
@@ -235,6 +249,14 @@ pub struct Backend {
     pub rx: Receiver<FromBackend>,
     reader: Sender<ToReader>,
     sync: Sender<SyncJob>,
+    plugin_jobs: Sender<PluginJob>,
+}
+
+/// Work for the plugin UI thread (answers arrive as `ViewItems` / `FilterMatches`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginJob {
+    View { id: String, generation: u64 },
+    Filter { id: String, generation: u64 },
 }
 
 /// Command-line overrides (`--config`, `--db`).
@@ -249,13 +271,19 @@ impl Backend {
         let (tx, rx) = mpsc::channel();
         let (reader_tx, reader_rx) = mpsc::channel();
         let (sync_tx, sync_rx) = mpsc::channel();
+        let (plugin_tx, plugin_rx) = mpsc::channel();
         let notify = Notify { tx, ctx };
         let sync = sync_tx.clone();
         thread::Builder::new()
             .name("marquee-reader".into())
-            .spawn(move || reader_main(notify, reader_rx, sync, sync_rx, overrides))
+            .spawn(move || reader_main(notify, reader_rx, sync, sync_rx, plugin_rx, overrides))
             .expect("spawn reader thread");
-        Backend { rx, reader: reader_tx, sync: sync_tx }
+        Backend { rx, reader: reader_tx, sync: sync_tx, plugin_jobs: plugin_tx }
+    }
+
+    /// Ask plugins for a view's items or a filter's matches.
+    pub fn plugin_job(&self, job: PluginJob) {
+        let _ = self.plugin_jobs.send(job);
     }
 
     pub fn send(&self, cmd: ToReader) {
@@ -296,6 +324,7 @@ fn reader_main(
     commands: Receiver<ToReader>,
     sync_tx: Sender<SyncJob>,
     sync_requests: Receiver<SyncJob>,
+    plugin_jobs: Receiver<PluginJob>,
     overrides: Overrides,
 ) {
     let (mut cfg, cfg_path) = match load_config(&overrides) {
@@ -336,8 +365,8 @@ fn reader_main(
     {
         let (n, p, c) = (notify.clone(), plugins.clone(), cfg.clone());
         thread::Builder::new()
-            .name("marquee-plugin-list".into())
-            .spawn(move || n.send(FromBackend::Plugins(p.rows(&c))))
+            .name("marquee-plugin-ui".into())
+            .spawn(move || plugin_ui_main(n, p, c, plugin_jobs))
             .expect("spawn thread");
     }
     notify.send(FromBackend::Libraries(cfg.libraries.clone()));
@@ -537,6 +566,38 @@ fn edit(notify: &Notify, conn: &Connection, result: marquee_core::Result<()>) {
     match result {
         Ok(()) => playlists_changed(notify, conn),
         Err(e) => notify.send(FromBackend::Error(e.to_string())),
+    }
+}
+
+/// Lists plugins, then runs view/filter requests (newest first wins for repeats),
+/// so the reader thread never waits on Lua.
+fn plugin_ui_main(notify: Notify, plugins: Plugins, cfg: Config, jobs: Receiver<PluginJob>) {
+    notify.send(FromBackend::Plugins(plugins.rows(&cfg)));
+    notify.send(FromBackend::PluginUi(plugins.ui()));
+    while let Ok(first) = jobs.recv() {
+        let mut queue: Vec<PluginJob> = Vec::new();
+        for job in std::iter::once(first).chain(jobs.try_iter()) {
+            // A newer request for the same view/filter replaces the older one.
+            let same = |a: &PluginJob, b: &PluginJob| match (a, b) {
+                (PluginJob::View { id: x, .. }, PluginJob::View { id: y, .. })
+                | (PluginJob::Filter { id: x, .. }, PluginJob::Filter { id: y, .. }) => x == y,
+                _ => false,
+            };
+            queue.retain(|q| !same(q, &job));
+            queue.push(job);
+        }
+        for job in queue {
+            match job {
+                PluginJob::View { id, generation } => {
+                    let result = plugins.view_items(&id);
+                    notify.send(FromBackend::ViewItems { id, generation, result });
+                }
+                PluginJob::Filter { id, generation } => {
+                    let result = plugins.filter_matches(&id).map(|ids| ids.into_iter().collect());
+                    notify.send(FromBackend::FilterMatches { id, generation, result });
+                }
+            }
+        }
     }
 }
 

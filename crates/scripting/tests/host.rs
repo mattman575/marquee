@@ -350,3 +350,72 @@ fn shipped_examples_load() {
     assert!(host.providers().iter().any(|p| p.name() == "anilist"));
     host.shutdown(Duration::from_secs(5));
 }
+
+#[test]
+fn views_filters_and_themes() {
+    let env = Env::new("ui");
+    env.touch("Heat (1995).mkv");
+    env.touch("Alien (1979).mkv");
+    env.touch("Some Show/S01E01.mkv");
+    env.plugin(
+        "lists",
+        "",
+        r##"
+        marquee.view { name = "Everything", icon = "★", items = function()
+            local out = {}
+            for _, s in ipairs(marquee.library.shows()) do out[#out + 1] = s end
+            for _, m in ipairs(marquee.library.movies()) do out[#out + 1] = m.id end
+            return out
+        end }
+        marquee.view { name = "Broken", items = function() return { { kind = "episode", id = 1 } } end }
+        marquee.filter { name = "Nineties", test = function(m) return m.year and m.year >= 1990 and m.year < 2000 end }
+        marquee.filter { name = "Has tags", kind = "show", test = function(s) return #s.tags > 0 end }
+        marquee.theme { name = "Amber", accent = "#e5a00d", background = "#111", rounding = 8 }
+        "##,
+    );
+    env.plugin("zz-copycat", "", r##"marquee.theme { name = "Amber", accent = "#00f" }"##);
+    env.plugin("badtheme", "", r##"marquee.theme { name = "Oops", accent = "orange" }"##);
+    let host = env.start(
+        "[plugins.lists]\nenabled = true\n[plugins.zz-copycat]\nenabled = true\n[plugins.badtheme]\nenabled = true\n",
+    );
+    let mut conn = db::open(&env.db()).unwrap();
+    marquee_core::scanner::scan(&mut conn, &env.config("")).unwrap();
+    let (heat, alien): (i64, i64) = (
+        conn.query_row("SELECT id FROM movies WHERE title = 'Heat'", [], |r| r.get(0)).unwrap(),
+        conn.query_row("SELECT id FROM movies WHERE title = 'Alien'", [], |r| r.get(0)).unwrap(),
+    );
+    let show: i64 = conn.query_row("SELECT id FROM shows", [], |r| r.get(0)).unwrap();
+
+    assert!(matches!(status(&host, "badtheme"), Status::Failed(e) if e.contains("not a colour")));
+    let views = host.views();
+    assert_eq!(views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["lists/Everything", "lists/Broken"]);
+    assert_eq!(views[0].icon.as_deref(), Some("★"));
+    let items = host.view_items("lists/Everything").unwrap();
+    use marquee_scripting::{ItemRef, UiKind};
+    assert_eq!(
+        items,
+        [
+            ItemRef { kind: UiKind::Show, id: show },
+            ItemRef { kind: UiKind::Movie, id: alien },
+            ItemRef { kind: UiKind::Movie, id: heat }
+        ]
+    );
+    assert!(host.view_items("lists/Broken").unwrap_err().contains("episode"));
+    assert!(host.view_items("nope").is_err());
+
+    let filters = host.filters();
+    assert_eq!(filters.len(), 2);
+    assert_eq!((filters[1].id.as_str(), filters[1].kind), ("lists/show/Has tags", UiKind::Show));
+    assert_eq!(host.filter_matches("lists/movie/Nineties").unwrap(), [heat]);
+    assert!(host.filter_matches("lists/show/Has tags").unwrap().is_empty());
+    plugins::add_tag(&conn, "show", show, "cozy").unwrap();
+    assert_eq!(host.filter_matches("lists/show/Has tags").unwrap(), [show]);
+
+    let themes = host.themes();
+    assert_eq!(themes.len(), 1, "the second Amber (plugins load in folder order) is dropped");
+    assert_eq!(
+        (themes[0].plugin.as_str(), themes[0].accent, themes[0].background),
+        ("lists", Some([0xe5, 0xa0, 0x0d]), Some([0x11; 3]))
+    );
+    host.shutdown(Duration::from_secs(5));
+}

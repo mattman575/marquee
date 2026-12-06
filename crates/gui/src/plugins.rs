@@ -23,6 +23,50 @@ pub struct PluginRow {
     pub registered: String,
 }
 
+/// A plugin view: an extra grid tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginView {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+/// A plugin filter for the movie or show grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginFilter {
+    pub id: String,
+    pub name: String,
+    pub shows: bool,
+}
+
+/// A plugin theme (colours as RGB).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    pub name: String,
+    pub plugin: String,
+    pub dark: bool,
+    pub accent: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
+    pub panel: Option<[u8; 3]>,
+    pub text: Option<[u8; 3]>,
+    pub rounding: Option<u8>,
+}
+
+/// One entry of a view: a movie or a show id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewItem {
+    pub show: bool,
+    pub id: i64,
+}
+
+/// Everything plugins add to the app's look and grid.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginUi {
+    pub views: Vec<PluginView>,
+    pub filters: Vec<PluginFilter>,
+    pub themes: Vec<Theme>,
+}
+
 /// Handle to the running plugins (cheap to clone).
 #[derive(Clone, Default)]
 pub struct Plugins {
@@ -102,6 +146,9 @@ impl Plugins {
                         parsers: Vec::new(),
                         commands: Vec::new(),
                         events: Vec::new(),
+                        views: Vec::new(),
+                        filters: Vec::new(),
+                        themes: Vec::new(),
                     })
                     .collect(),
             };
@@ -118,6 +165,9 @@ impl Plugins {
                     add("parser", &r.parsers);
                     add("command", &r.commands);
                     add("events:", &r.events);
+                    add("view", &r.views);
+                    add("filter", &r.filters);
+                    add("theme", &r.themes);
                     PluginRow {
                         version: r.manifest.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
                         description: r.manifest.as_ref().and_then(|m| m.description.clone()).unwrap_or_default(),
@@ -131,6 +181,63 @@ impl Plugins {
         }
         #[cfg(not(feature = "scripting"))]
         Vec::new()
+    }
+
+    /// Views, filters and themes (waits for loading).
+    pub fn ui(&self) -> PluginUi {
+        #[cfg(feature = "scripting")]
+        if let Some(h) = &self.host {
+            use marquee_scripting::UiKind;
+            h.wait_loaded(Duration::from_secs(30));
+            return PluginUi {
+                views: h.views().into_iter().map(|v| PluginView { id: v.id, name: v.name, icon: v.icon }).collect(),
+                filters: h
+                    .filters()
+                    .into_iter()
+                    .map(|f| PluginFilter { id: f.id, name: f.name, shows: f.kind == UiKind::Show })
+                    .collect(),
+                themes: h
+                    .themes()
+                    .into_iter()
+                    .map(|t| Theme {
+                        name: t.name,
+                        plugin: t.plugin,
+                        dark: t.dark,
+                        accent: t.accent,
+                        background: t.background,
+                        panel: t.panel,
+                        text: t.text,
+                        rounding: t.rounding,
+                    })
+                    .collect(),
+            };
+        }
+        PluginUi::default()
+    }
+
+    /// The items of view `id`, in the plugin's order.
+    #[cfg_attr(not(feature = "scripting"), allow(unused_variables))]
+    pub fn view_items(&self, id: &str) -> Result<Vec<ViewItem>, String> {
+        #[cfg(feature = "scripting")]
+        if let Some(h) = &self.host {
+            return h.view_items(id).map(|items| {
+                items
+                    .into_iter()
+                    .map(|i| ViewItem { show: i.kind == marquee_scripting::UiKind::Show, id: i.id })
+                    .collect()
+            });
+        }
+        Err("plugins are not running".into())
+    }
+
+    /// Ids that pass filter `id`.
+    #[cfg_attr(not(feature = "scripting"), allow(unused_variables))]
+    pub fn filter_matches(&self, id: &str) -> Result<Vec<i64>, String> {
+        #[cfg(feature = "scripting")]
+        if let Some(h) = &self.host {
+            return h.filter_matches(id);
+        }
+        Err("plugins are not running".into())
     }
 
     /// Built with plugin support.
