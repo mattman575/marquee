@@ -4,14 +4,16 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use walkdir::WalkDir;
 
 use crate::Result;
 use crate::config::{Config, Library, LibraryKind};
+use crate::db::plugins;
 use crate::db::queries::{self, MovieRecord, ShowRecord};
+use crate::hooks::{Event, Hooks, LibrarySummary, NoHooks, ParseOverride};
 use crate::parse::{self, EpisodeGuess, MovieGuess, Parsed, clean::normalize, loose_episode_number};
 use crate::sidecar::{Art, DirListing};
 
@@ -90,6 +92,8 @@ pub fn is_excluded_dir(name: &OsStr) -> bool {
 }
 
 struct Found {
+    /// Row id, if the file is already known.
+    id: Option<i64>,
     path: PathBuf,
     path_str: String,
     size: i64,
@@ -101,9 +105,16 @@ struct Found {
 
 /// Walk every library folder, diff against the DB and ingest new or changed files.
 pub fn scan(conn: &mut Connection, cfg: &Config) -> Result<ScanReport> {
+    scan_with(conn, cfg, &NoHooks)
+}
+
+/// `scan`, asking `hooks` for parser overrides and reporting new items and the
+/// finished scan to it.
+pub fn scan_with(conn: &mut Connection, cfg: &Config, hooks: &dyn Hooks) -> Result<ScanReport> {
+    let started = Instant::now();
     let mut report = ScanReport::default();
     for lib in &cfg.libraries {
-        let lr = scan_library(conn, lib, cfg.follow_symlinks, &mut report.warnings)?;
+        let lr = scan_library(conn, lib, cfg.follow_symlinks, &mut report.warnings, hooks)?;
         report.libraries.push(lr);
     }
     let reparsed = report.libraries.iter().any(|l| l.reparsed);
@@ -113,7 +124,27 @@ pub fn scan(conn: &mut Connection, cfg: &Config) -> Result<ScanReport> {
     if reparsed {
         queries::prune_regrouped(conn)?;
     }
+    if hooks.wants_events() {
+        let libraries = report
+            .libraries
+            .iter()
+            .map(|l| LibrarySummary {
+                root: l.root.to_string_lossy().into_owned(),
+                kind: l.kind.unwrap_or(LibraryKind::Mixed),
+                added: l.added,
+                updated: l.updated,
+                missing: l.missing,
+                unknown: l.unknown,
+                skipped: l.skipped.is_some(),
+            })
+            .collect();
+        hooks.emit(Event::ScanComplete { libraries, duration_ms: started.elapsed().as_millis() as u64 });
+    }
     Ok(report)
+}
+
+fn plugin_parsers_key(root: &str) -> String {
+    format!("parser_plugins:{root}")
 }
 
 fn scan_library(
@@ -121,6 +152,7 @@ fn scan_library(
     lib: &Library,
     follow_symlinks: bool,
     warnings: &mut Vec<String>,
+    hooks: &dyn Hooks,
 ) -> Result<LibraryReport> {
     let mut lr = LibraryReport { root: lib.path.clone(), kind: Some(lib.kind), ..Default::default() };
     let root = &lib.path;
@@ -135,8 +167,11 @@ fn scan_library(
         return Ok(lr);
     }
 
-    // The parser got smarter since these files were read: read them all again, once.
-    let reparse = queries::parser_version(conn, &root_str)? != parse::VERSION;
+    // The parser got smarter (or plugin parsers changed) since these files were
+    // read: read them all again, once.
+    let fingerprint = hooks.parser_fingerprint();
+    let plugin_parsers = plugins::meta_get(conn, &plugin_parsers_key(&root_str))?.unwrap_or_default();
+    let reparse = queries::parser_version(conn, &root_str)? != parse::VERSION || plugin_parsers != fingerprint;
 
     // Everything we know under this root; entries we see get removed, the rest are missing.
     let mut known = queries::known_files(conn, &root_str)?;
@@ -183,6 +218,7 @@ fn scan_library(
                 }
             }
             prev => todo.push(Found {
+                id: prev.as_ref().map(|k| k.id),
                 changed: prev.as_ref().is_none_or(|k| k.size != size || k.mtime != mtime),
                 path: entry.into_path(),
                 path_str,
@@ -195,10 +231,21 @@ fn scan_library(
 
     let mut shows = ShowCache::default();
     for chunk in todo.chunks(BATCH) {
+        let before = if hooks.wants_events() { Some(plugins::max_ids(conn)?) } else { None };
         let tx = conn.transaction()?;
         for f in chunk {
             let rel = f.path.strip_prefix(root).unwrap_or(&f.path);
-            let parsed = parse::parse(rel, lib.kind);
+            let parsed = match hooks.parse_override(rel, lib.kind) {
+                Some(ParseOverride::Parsed(p)) => p,
+                Some(ParseOverride::Ignore) => {
+                    // A plugin says this isn't library material: forget it if we had it.
+                    if let Some(id) = f.id {
+                        queries::delete_files(&tx, &[id])?;
+                    }
+                    continue;
+                }
+                None => parse::parse(rel, lib.kind),
+            };
             if matches!(parsed, Parsed::Unknown) {
                 lr.unknown += 1;
             }
@@ -212,6 +259,12 @@ fn scan_library(
             }
         }
         tx.commit()?;
+        if let Some(before) = before {
+            let items = plugins::items_since(conn, before)?;
+            for batch in items.chunks(BATCH) {
+                hooks.emit(Event::ItemsAdded { items: batch.to_vec() });
+            }
+        }
     }
 
     // Soft-delete what disappeared — unless the walk saw nothing at all, which far
@@ -236,6 +289,7 @@ fn scan_library(
     queries::delete_files(&tx, &excluded)?;
     if reparse {
         queries::set_parser_version(&tx, &root_str, parse::VERSION)?;
+        plugins::meta_set(&tx, &plugin_parsers_key(&root_str), &fingerprint)?;
     }
     tx.commit()?;
     lr.missing = gone.len() + excluded.len();
@@ -408,6 +462,105 @@ mod tests {
 
     fn count(conn: &Connection, sql: &str) -> i64 {
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        events: std::sync::Mutex<Vec<Event>>,
+        fingerprint: std::sync::Mutex<String>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Hooks for Recorder {
+        fn emit(&self, e: Event) {
+            self.events.lock().unwrap().push(e);
+        }
+        fn wants_events(&self) -> bool {
+            true
+        }
+        fn parse_override(&self, rel: &Path, _: LibraryKind) -> Option<ParseOverride> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let name = rel.file_stem()?.to_str()?;
+            if name.contains("junk") {
+                return Some(ParseOverride::Ignore);
+            }
+            // "The Daily Show/2024.01.05.mkv" -> season 2024, episode 105
+            let show = rel.parent()?.to_str()?;
+            let parts: Vec<u32> = name.split('.').filter_map(|p| p.parse().ok()).collect();
+            match parts[..] {
+                [y, m, d] => Some(ParseOverride::Parsed(Parsed::Episode(EpisodeGuess {
+                    show: show.into(),
+                    show_year: None,
+                    show_tmdb_id: None,
+                    show_dir: Some(PathBuf::from(show)),
+                    season: y,
+                    episodes: vec![m * 100 + d],
+                    title: None,
+                    season_dir: None,
+                }))),
+                _ => None,
+            }
+        }
+        fn parser_fingerprint(&self) -> String {
+            self.fingerprint.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn hooks_override_parsing_and_hear_about_new_items() {
+        let root = tempdir("hooks");
+        touch(&root, "The Daily Show/2024.01.05.mkv");
+        touch(&root, "The Daily Show/2024.01.06.mkv");
+        touch(&root, "The Daily Show/junk.mkv");
+        touch(&root, "Movies/Heat (1995).mkv");
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let config = cfg(vec![(root.clone(), LibraryKind::Mixed)]);
+        let rec = Recorder::default();
+        *rec.fingerprint.lock().unwrap() = "daily@1".into();
+
+        scan_with(&mut conn, &config, &rec).unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id = e.season_id WHERE s.season_number = 2024"
+            ),
+            2
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM files"), 3, "junk.mkv is ignored");
+        let events = std::mem::take(&mut *rec.events.lock().unwrap());
+        let added: Vec<&crate::hooks::ItemInfo> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ItemsAdded { items } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let kinds: Vec<&str> = added.iter().map(|i| i.kind.as_str()).collect();
+        assert_eq!(kinds, ["movie", "show", "episode", "episode"]);
+        assert_eq!(added[2].show.as_deref(), Some("The Daily Show"));
+        let mut eps: Vec<_> = added[2..].iter().map(|i| (i.season, i.episode)).collect();
+        eps.sort();
+        assert_eq!(eps, [(Some(2024), Some(105)), (Some(2024), Some(106))]);
+        assert!(matches!(events.last(), Some(Event::ScanComplete { libraries, .. }) if libraries[0].added == 3));
+
+        // Nothing changed: nothing parsed, nothing added.
+        let asked = rec.asked.load(std::sync::atomic::Ordering::SeqCst);
+        scan_with(&mut conn, &config, &rec).unwrap();
+        assert_eq!(
+            rec.asked.load(std::sync::atomic::Ordering::SeqCst),
+            asked + 1,
+            "only the ignored file is asked again"
+        );
+        assert!(!rec.events.lock().unwrap().iter().any(|e| matches!(e, Event::ItemsAdded { .. })));
+
+        // Plugin parsers changed (or were removed): every file is read again, once.
+        *rec.fingerprint.lock().unwrap() = String::new();
+        let r = scan(&mut conn, &config).unwrap();
+        assert!(r.libraries[0].reparsed);
+        let r = scan(&mut conn, &config).unwrap();
+        assert!(!r.libraries[0].reparsed);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

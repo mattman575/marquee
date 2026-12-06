@@ -8,6 +8,7 @@ pub mod config;
 pub mod db;
 /// The crate's error type.
 pub mod error;
+pub mod hooks;
 pub mod images;
 pub mod model;
 pub mod parse;

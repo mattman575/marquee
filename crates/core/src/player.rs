@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::db::watch::{self, WatchTarget};
+use crate::hooks::{Event, ItemKind, ProgressReason, SharedHooks};
 use crate::{Error, Result};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -48,6 +49,17 @@ pub struct Tracker {
     duration: Option<f64>,
     eof: bool,
     last_save: Instant,
+    events: Option<Events>,
+}
+
+/// Where a tracker reports playback events (only when someone listens).
+#[derive(Debug)]
+struct Events {
+    hooks: SharedHooks,
+    title: String,
+    path: String,
+    paused: bool,
+    seek_pending: bool,
 }
 
 /// How a session ended.
@@ -66,14 +78,77 @@ pub struct Finished {
 impl Tracker {
     /// A tracker for `target`, nothing played yet.
     pub fn new(target: WatchTarget) -> Self {
-        Tracker { target, position: None, duration: None, eof: false, last_save: Instant::now() }
+        Tracker { target, position: None, duration: None, eof: false, last_save: Instant::now(), events: None }
+    }
+
+    /// Report playback start / progress / stop / watched to `hooks` (for plugins).
+    pub fn with_hooks(mut self, hooks: SharedHooks, title: &str, path: &str) -> Self {
+        if hooks.wants_events() {
+            self.events = Some(Events {
+                hooks,
+                title: title.to_owned(),
+                path: path.to_owned(),
+                paused: false,
+                seek_pending: false,
+            });
+        }
+        self
+    }
+
+    fn emit_progress(&self, reason: ProgressReason) {
+        if let (Some(ev), Some(position)) = (&self.events, self.position) {
+            let (kind, id) = ItemKind::of_target(&self.target);
+            ev.hooks.emit(Event::PlaybackProgress {
+                kind,
+                id,
+                position,
+                duration: self.duration,
+                paused: ev.paused,
+                reason,
+            });
+        }
     }
 
     /// Returns true for the first position (playback has started).
     pub fn position(&mut self, pos: f64) -> bool {
         let first = self.position.is_none();
         self.position = Some(pos);
+        if let Some(ev) = &mut self.events {
+            if first {
+                let (kind, id) = ItemKind::of_target(&self.target);
+                let episode_ids = match &self.target {
+                    WatchTarget::Episodes(ids) => ids.clone(),
+                    WatchTarget::Movie(_) => Vec::new(),
+                };
+                ev.hooks.emit(Event::PlaybackStart {
+                    kind,
+                    id,
+                    episode_ids,
+                    title: ev.title.clone(),
+                    path: ev.path.clone(),
+                    position: pos,
+                });
+            } else if std::mem::take(&mut ev.seek_pending) {
+                self.emit_progress(ProgressReason::Seek);
+            }
+        }
         first
+    }
+
+    /// Playback was paused or resumed.
+    pub fn paused(&mut self, paused: bool) {
+        let Some(ev) = &mut self.events else { return };
+        if ev.paused != paused {
+            ev.paused = paused;
+            self.emit_progress(if paused { ProgressReason::Pause } else { ProgressReason::Resume });
+        }
+    }
+
+    /// The user seeked; reported with the next position.
+    pub fn seeked(&mut self) {
+        if let Some(ev) = &mut self.events {
+            ev.seek_pending = true;
+        }
     }
 
     /// Record the file's length.
@@ -100,6 +175,7 @@ impl Tracker {
         {
             watch::record_progress(conn, &self.target, pos, self.duration, false)?;
             self.last_save = Instant::now();
+            self.emit_progress(ProgressReason::Tick);
         }
         Ok(())
     }
@@ -110,8 +186,34 @@ impl Tracker {
             return Ok(Finished { position: 0.0, duration: self.duration, watched: false, played: false });
         }
         let position = self.position.unwrap_or(0.0);
+        let was_watched = match &self.events {
+            Some(_) => watch::watch_state(conn, &self.target)?.is_some_and(|s| s.watched),
+            None => false,
+        };
         let watched = watch::record_progress(conn, &self.target, position, self.duration, self.eof)?;
+        if let Some(ev) = &self.events {
+            let (kind, id) = ItemKind::of_target(&self.target);
+            ev.hooks.emit(Event::PlaybackStop { kind, id, position, duration: self.duration, finished: watched });
+            if watched && !was_watched {
+                emit_watched(&ev.hooks, &self.target, true);
+            }
+        }
         Ok(Finished { position, duration: self.duration, watched, played: true })
+    }
+}
+
+/// Report a watched-state change of every item in `target` (one event per episode).
+pub fn emit_watched(hooks: &SharedHooks, target: &WatchTarget, watched: bool) {
+    if !hooks.wants_events() {
+        return;
+    }
+    match target {
+        WatchTarget::Movie(id) => hooks.emit(Event::Watched { kind: ItemKind::Movie, id: *id, watched }),
+        WatchTarget::Episodes(ids) => {
+            for id in ids {
+                hooks.emit(Event::Watched { kind: ItemKind::Episode, id: *id, watched });
+            }
+        }
     }
 }
 
@@ -146,12 +248,14 @@ pub struct Player {
     pub mpv: String,
     /// Extra mpv arguments.
     pub args: Vec<String>,
+    /// Where playback events go (plugins).
+    pub hooks: SharedHooks,
 }
 
 impl Player {
     /// mpv program and arguments from the config.
     pub fn from_config(cfg: &Config) -> Self {
-        Player { mpv: cfg.mpv_path.clone(), args: cfg.mpv_args.clone() }
+        Player { mpv: cfg.mpv_path.clone(), args: cfg.mpv_args.clone(), hooks: SharedHooks::default() }
     }
 
     /// Play to completion (until mpv exits or `stop` is set). Progress is written
@@ -183,7 +287,7 @@ impl Player {
             })
         })?;
 
-        let result = track(conn, req, stop, &mut child, &socket, &mut on_event);
+        let result = track(conn, req, stop, &mut child, &socket, &self.hooks, &mut on_event);
         if result.is_err() {
             let _ = child.kill();
         }
@@ -221,6 +325,7 @@ fn track(
     stop: &AtomicBool,
     child: &mut Child,
     socket: &std::path::Path,
+    hooks: &SharedHooks,
     on_event: &mut impl FnMut(&PlayerEvent),
 ) -> Result<()> {
     let stream = connect(socket, child)?;
@@ -228,8 +333,9 @@ fn track(
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     writer.write_all(b"{\"command\":[\"observe_property\",1,\"duration\"]}\n")?;
+    writer.write_all(b"{\"command\":[\"observe_property\",2,\"pause\"]}\n")?;
 
-    let mut t = Tracker::new(req.target.clone());
+    let mut t = Tracker::new(req.target.clone()).with_hooks(hooks.clone(), &req.title, &req.source);
     let mut last_poll = Instant::now() - POLL;
     let mut quit_sent = false;
     let mut line = String::new();
@@ -278,6 +384,12 @@ fn handle(line: &str, t: &mut Tracker, on_event: &mut impl FnMut(&PlayerEvent)) 
                 t.duration(d);
             }
         }
+        Some("property-change") if v["name"] == "pause" => {
+            if let Some(p) = v["data"].as_bool() {
+                t.paused(p);
+            }
+        }
+        Some("seek") => t.seeked(),
         Some("end-file") if v["reason"] == "eof" => t.eof(),
         _ => {}
     }
@@ -295,6 +407,61 @@ mod tests {
     use super::*;
     use crate::db::queries::{self, MovieRecord};
     use crate::db::watch::watch_state;
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<Event>>);
+
+    impl crate::hooks::Hooks for Recorder {
+        fn emit(&self, e: Event) {
+            self.0.lock().unwrap().push(e);
+        }
+        fn wants_events(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn tracker_reports_playback_to_hooks() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let id =
+            queries::find_or_create_movie(&conn, &MovieRecord { title: "Heat".into(), ..Default::default() }).unwrap();
+        let rec = std::sync::Arc::new(Recorder::default());
+        let hooks = SharedHooks::new(rec.clone());
+        let mut t = Tracker::new(WatchTarget::Movie(id)).with_hooks(hooks.clone(), "Heat", "/m/Heat.mkv");
+        t.duration(100.0);
+        assert!(t.position(5.0));
+        t.paused(true);
+        t.paused(true); // no change, no event
+        t.paused(false);
+        t.seeked();
+        t.position(95.0);
+        t.finish(&conn).unwrap();
+
+        let ev = rec.0.lock().unwrap().clone();
+        let reasons: Vec<&str> = ev
+            .iter()
+            .filter_map(|e| match e {
+                Event::PlaybackProgress { reason, .. } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["pause", "resume", "seek"]);
+        assert!(
+            matches!(&ev[0], Event::PlaybackStart { path, position, .. } if path == "/m/Heat.mkv" && *position == 5.0)
+        );
+        assert!(matches!(ev[ev.len() - 2], Event::PlaybackStop { finished: true, .. }));
+        assert_eq!(ev[ev.len() - 1], Event::Watched { kind: crate::hooks::ItemKind::Movie, id, watched: true });
+
+        // Watching it again doesn't report "watched" a second time.
+        let mut t = Tracker::new(WatchTarget::Movie(id)).with_hooks(hooks, "Heat", "/m/Heat.mkv");
+        t.duration(100.0);
+        t.position(99.0);
+        t.eof();
+        let n = rec.0.lock().unwrap().len();
+        t.finish(&conn).unwrap();
+        let ev = rec.0.lock().unwrap();
+        assert!(!ev[n..].iter().any(|e| matches!(e, Event::Watched { .. })));
+    }
 
     #[test]
     fn time_format() {
@@ -346,7 +513,7 @@ mod tests {
     #[test]
     fn missing_mpv_is_a_clear_error() {
         let conn = crate::db::open_in_memory().unwrap();
-        let player = Player { mpv: "/nonexistent/mpv".into(), args: vec![] };
+        let player = Player { mpv: "/nonexistent/mpv".into(), args: vec![], hooks: Default::default() };
         let req = PlayRequest { source: "x.mkv".into(), title: "x".into(), target: WatchTarget::Movie(1), start: None };
         let err = player.play(&conn, &req, &AtomicBool::new(false), |_| {}).unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
@@ -373,7 +540,7 @@ mod tests {
         assert!(status.success() && clip.is_file(), "mpv could not encode the test clip");
 
         // 1) Quit after ~3 s of a 60 s clip: position saved, not watched.
-        let player = Player { mpv: "mpv".into(), args: headless.clone() };
+        let player = Player { mpv: "mpv".into(), args: headless.clone(), hooks: Default::default() };
         let req = PlayRequest {
             source: clip.display().to_string(),
             title: "Test".into(),
@@ -400,7 +567,11 @@ mod tests {
         assert_eq!(s.duration.map(|d| d.round()), Some(60.0));
 
         // 2) Resume from 50 s at 4x speed: runs to EOF, becomes watched, resume cleared.
-        let player = Player { mpv: "mpv".into(), args: [headless, vec!["--speed=4".into()]].concat() };
+        let player = Player {
+            mpv: "mpv".into(),
+            args: [headless, vec!["--speed=4".into()]].concat(),
+            hooks: Default::default(),
+        };
         let req = PlayRequest { start: Some(50.0), ..req };
         let mut first_pos = None;
         player

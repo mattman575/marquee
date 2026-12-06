@@ -1,5 +1,6 @@
 pub mod matching;
 pub mod migrations;
+pub mod plugins;
 pub mod queries;
 pub mod watch;
 

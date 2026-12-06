@@ -29,6 +29,14 @@ tmdb_api_key = ""
 # Database location (default: ~/.local/share/marquee/library.db).
 # db_path = "~/.local/share/marquee/library.db"
 
+# Lua plugins (docs/scripting.md) live in ~/.config/marquee/plugins/<name>/. They stay
+# off until enabled here, and only get the permissions you approve:
+#   marquee plugins                   list plugins, their state and what they ask for
+#   marquee plugins approve <name>    approve what it asks for, and enable it
+# [plugins.hook-logger]
+# enabled = true
+# settings = { verbose = true }
+
 # kind = "movies" | "tv" | "mixed"
 [[library]]
 path = "~/Videos/Movies"

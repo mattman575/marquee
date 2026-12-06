@@ -754,6 +754,10 @@ pub fn merge_movie(conn: &Connection, from: i64, into: i64) -> Result<()> {
         "UPDATE OR IGNORE external_ids SET item_id = ?2 WHERE item_kind = 'movie' AND item_id = ?1",
         [from, into],
     )?;
+    conn.execute(
+        "UPDATE OR IGNORE user_tags SET item_id = ?2 WHERE item_kind = 'movie' AND item_id = ?1",
+        [from, into],
+    )?;
     conn.execute("UPDATE files SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
     conn.execute("UPDATE OR IGNORE playlist_items SET movie_id = ?2 WHERE movie_id = ?1", [from, into])?;
     conn.execute(
@@ -780,6 +784,10 @@ pub fn merge_show(conn: &Connection, from: i64, into: i64) -> Result<()> {
         "UPDATE OR IGNORE external_ids SET item_id = ?2 WHERE item_kind = 'show' AND item_id = ?1",
         [from, into],
     )?;
+    conn.execute(
+        "UPDATE OR IGNORE user_tags SET item_id = ?2 WHERE item_kind = 'show' AND item_id = ?1",
+        [from, into],
+    )?;
     let eps: Vec<(i64, u32, u32, Option<String>)> = conn
         .prepare(
             "SELECT e.id, se.season_number, e.episode_number, e.title
@@ -792,6 +800,10 @@ pub fn merge_show(conn: &Connection, from: i64, into: i64) -> Result<()> {
         let into_ep = find_or_create_episode(conn, season_id, number, title.as_deref())?;
         conn.execute("UPDATE OR IGNORE file_episodes SET episode_id = ?2 WHERE episode_id = ?1", [from_ep, into_ep])?;
         conn.execute("UPDATE OR IGNORE watch_state SET episode_id = ?2 WHERE episode_id = ?1", [from_ep, into_ep])?;
+        conn.execute(
+            "UPDATE OR IGNORE user_tags SET item_id = ?2 WHERE item_kind = 'episode' AND item_id = ?1",
+            [from_ep, into_ep],
+        )?;
     }
     conn.execute(
         "UPDATE shows SET

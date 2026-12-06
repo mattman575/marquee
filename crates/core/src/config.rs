@@ -1,5 +1,6 @@
 //! `~/.config/marquee/config.toml`. `TMDB_API_KEY` in the environment overrides the file.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
@@ -136,6 +137,116 @@ pub struct Config {
     /// Library folders (`[[library]]` blocks).
     #[serde(default, rename = "library")]
     pub libraries: Vec<Library>,
+    /// Lua plugins: where they live, which are enabled, what they may do.
+    #[serde(default)]
+    pub plugins: PluginsConfig,
+}
+
+/// The `[plugins]` table.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct PluginsConfig {
+    /// Plugin folder (default `~/.config/marquee/plugins`).
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// `[plugins.<name>]` tables.
+    #[serde(flatten)]
+    pub entries: BTreeMap<String, PluginEntry>,
+}
+
+/// One `[plugins.<name>]` table.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginEntry {
+    /// Load the plugin (default false: plugins are off until enabled).
+    #[serde(default)]
+    pub enabled: bool,
+    /// What the user allowed it to do.
+    #[serde(default)]
+    pub approved: Permissions,
+    /// Free-form settings, readable by the plugin as `marquee.settings`.
+    #[serde(default)]
+    pub settings: toml::Table,
+}
+
+/// What a plugin may do beyond the sandbox: asked for in `plugin.toml`, granted in
+/// the config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permissions {
+    /// Hosts it may reach over HTTPS ("graphql.anilist.co").
+    #[serde(default)]
+    pub network: Vec<String>,
+    /// Folders it may read (besides its own).
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Limited library writes: "watched", "tags".
+    #[serde(default)]
+    pub library_write: Vec<String>,
+    /// May register CLI commands.
+    #[serde(default)]
+    pub commands: bool,
+}
+
+/// The library writes a plugin can ask for.
+pub const LIBRARY_WRITES: &[&str] = &["watched", "tags"];
+
+impl Permissions {
+    /// Everything in `self` is also in `granted`.
+    pub fn covered_by(&self, granted: &Permissions) -> bool {
+        self.network.iter().all(|h| granted.network.iter().any(|g| g.eq_ignore_ascii_case(h)))
+            && self.read.iter().all(|r| granted.read.contains(r))
+            && self.library_write.iter().all(|w| granted.library_write.contains(w))
+            && (!self.commands || granted.commands)
+    }
+
+    /// Nothing asked for.
+    pub fn is_empty(&self) -> bool {
+        self == &Permissions::default()
+    }
+
+    /// One line per permission, for showing the user ("network: graphql.anilist.co").
+    pub fn describe(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.network.is_empty() {
+            out.push(format!("network (HTTPS): {}", self.network.join(", ")));
+        }
+        if !self.read.is_empty() {
+            out.push(format!("read folders: {}", self.read.join(", ")));
+        }
+        if !self.library_write.is_empty() {
+            out.push(format!("library writes: {}", self.library_write.join(", ")));
+        }
+        if self.commands {
+            out.push("add CLI commands".into());
+        }
+        out
+    }
+
+    /// As a TOML inline table: `{ network = ["a.b"], commands = true }`.
+    pub fn to_inline_toml(&self) -> String {
+        let arr = |v: &[String]| toml::Value::Array(v.iter().map(|s| toml::Value::String(s.clone())).collect());
+        let mut parts = Vec::new();
+        if !self.network.is_empty() {
+            parts.push(format!("network = {}", arr(&self.network)));
+        }
+        if !self.read.is_empty() {
+            parts.push(format!("read = {}", arr(&self.read)));
+        }
+        if !self.library_write.is_empty() {
+            parts.push(format!("library_write = {}", arr(&self.library_write)));
+        }
+        if self.commands {
+            parts.push("commands = true".into());
+        }
+        if parts.is_empty() { "{}".into() } else { format!("{{ {} }}", parts.join(", ")) }
+    }
+}
+
+/// A valid plugin name: 1–64 of `[a-z0-9-]`, not starting with `-`.
+pub fn valid_plugin_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 impl Default for Config {
@@ -153,6 +264,7 @@ impl Default for Config {
             watch: true,
             player: PlayerMode::Auto,
             libraries: Vec::new(),
+            plugins: PluginsConfig::default(),
         }
     }
 }
@@ -221,9 +333,32 @@ impl Config {
         if let Some(p) = &cfg.db_path {
             cfg.db_path = Some(expand_tilde(p));
         }
+        if let Some(p) = &cfg.plugins.dir {
+            cfg.plugins.dir = Some(expand_tilde(p));
+        }
+        for (name, entry) in &mut cfg.plugins.entries {
+            if !valid_plugin_name(name) {
+                return Err(Error::Config(format!(
+                    "[plugins.{name}]: plugin names are lowercase letters, digits and '-'"
+                )));
+            }
+            for r in &mut entry.approved.read {
+                if let Some(p) = expand_tilde(Path::new(r.as_str())).to_str() {
+                    *r = p.to_owned();
+                }
+            }
+        }
         cfg.tmdb_api_key = cfg.tmdb_api_key.filter(|k| !k.trim().is_empty());
         cfg.omdb_api_key = cfg.omdb_api_key.filter(|k| !k.trim().is_empty());
         Ok(cfg)
+    }
+
+    /// The plugin folder: `[plugins] dir` if set, else `~/.config/marquee/plugins`.
+    pub fn plugins_dir(&self) -> Result<PathBuf> {
+        match &self.plugins.dir {
+            Some(p) => Ok(p.clone()),
+            None => Ok(project_dirs()?.config_dir().join("plugins")),
+        }
     }
 
     /// The database file: `db_path` if set, else the XDG data dir.
@@ -448,10 +583,83 @@ pub fn save_settings(path: &Path, new: &Config) -> Result<()> {
     let check = Config::parse(&out)?;
     let mut expect = new.clone();
     expect.libraries = old.libraries.clone();
+    expect.plugins = old.plugins.clone();
     expect.tmdb_api_key = expect.tmdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
     expect.omdb_api_key = expect.omdb_api_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_owned());
     expect.language = expect.language.trim().to_owned();
     expect.mpv_path = expect.mpv_path.trim().to_owned();
+    if check != expect {
+        return Err(Error::Config("could not update the config file safely; edit it by hand".into()));
+    }
+    write_atomic(path, &out)
+}
+
+/// Enable/disable plugin `name` and/or replace its approved permissions in the
+/// config file, keeping everything else (its `settings` included) as it is.
+pub fn set_plugin(path: &Path, name: &str, enabled: Option<bool>, approved: Option<&Permissions>) -> Result<()> {
+    if !valid_plugin_name(name) {
+        return Err(Error::Config(format!("'{name}' is not a valid plugin name")));
+    }
+    let text = read_or_starter(path)?;
+    let old = Config::parse(&text)?;
+    let header = |l: &str| -> Option<String> {
+        let t = l.split('#').next().unwrap_or("").trim();
+        let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+        if inner.starts_with('[') {
+            return None; // [[array]]
+        }
+        Some(inner.split('.').map(|p| p.trim().trim_matches('"')).collect::<Vec<_>>().join("."))
+    };
+    let is_table = |l: &str| l.trim_start().starts_with('[');
+    let own = format!("plugins.{name}");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+
+    // An `approved` sub-table would clash with the inline table written below.
+    let sub = format!("{own}.approved");
+    if let Some(i) = lines.iter().position(|l| header(l).as_deref() == Some(sub.as_str())) {
+        let end = (i + 1..lines.len()).find(|&j| is_table(&lines[j])).unwrap_or(lines.len());
+        lines.drain(i..end);
+    }
+
+    let set = |lines: &mut Vec<String>, key: &str, value: String| {
+        let start = lines.iter().position(|l| header(l).as_deref() == Some(own.as_str()));
+        let Some(start) = start else {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            lines.extend([String::new(), format!("[{own}]"), format!("{key} = {value}")]);
+            return;
+        };
+        let end = (start + 1..lines.len()).find(|&j| is_table(&lines[j])).unwrap_or(lines.len());
+        let assigns = |l: &str| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
+        match (start + 1..end).find(|&j| assigns(&lines[j])) {
+            Some(j) => lines[j] = format!("{key} = {value}"),
+            None => lines.insert(start + 1, format!("{key} = {value}")),
+        }
+    };
+    if let Some(e) = enabled {
+        set(&mut lines, "enabled", e.to_string());
+    }
+    if let Some(a) = approved {
+        set(&mut lines, "approved", a.to_inline_toml());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+
+    let check = Config::parse(&out)?;
+    let mut expect = old.clone();
+    let entry = expect.plugins.entries.entry(name.to_owned()).or_default();
+    if let Some(e) = enabled {
+        entry.enabled = e;
+    }
+    if let Some(a) = approved {
+        entry.approved = Config::parse(&format!("[plugins.x]\napproved = {}", a.to_inline_toml()))?
+            .plugins
+            .entries
+            .remove("x")
+            .map(|e| e.approved)
+            .unwrap_or_default();
+    }
     if check != expect {
         return Err(Error::Config("could not update the config file safely; edit it by hand".into()));
     }
@@ -596,6 +804,61 @@ fn expand_tilde(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_table() {
+        let cfg = Config::parse(
+            "[plugins]\ndir = \"/opt/mq\"\n[plugins.anilist]\nenabled = true\n\
+             approved = { network = [\"graphql.anilist.co\"], library_write = [\"tags\"] }\n\
+             settings = { prefer_romaji = true }\n[plugins.off]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.plugins.dir.as_deref(), Some(Path::new("/opt/mq")));
+        let a = &cfg.plugins.entries["anilist"];
+        assert!(a.enabled && !cfg.plugins.entries["off"].enabled);
+        assert_eq!(a.approved.network, ["graphql.anilist.co"]);
+        assert_eq!(a.settings["prefer_romaji"], toml::Value::Boolean(true));
+        let asked = Permissions { network: vec!["GraphQL.anilist.co".into()], ..Default::default() };
+        assert!(asked.covered_by(&a.approved));
+        assert!(!Permissions { commands: true, ..Default::default() }.covered_by(&a.approved));
+        assert!(Config::parse("[plugins.Bad_Name]\n").is_err());
+        assert!(Config::parse("[plugins.x]\nenabld = true\n").is_err(), "typos are reported");
+    }
+
+    #[test]
+    fn set_plugin_edits_only_its_lines() {
+        let dir = std::env::temp_dir().join(format!("marquee-plug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let start = "language = \"de-DE\" # mine\n\n[plugins.anilist] # note\nsettings = { a = 1 }\n\n\
+                     [plugins.anilist.approved]\nnetwork = [\"x.org\"]\n\n[[library]]\npath = \"/m\"\nkind = \"movies\"\n";
+        std::fs::write(&path, start).unwrap();
+        let perms = Permissions {
+            network: vec!["graphql.anilist.co".into()],
+            library_write: vec!["tags".into()],
+            ..Default::default()
+        };
+        set_plugin(&path, "anilist", Some(true), Some(&perms)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("language = \"de-DE\" # mine") && text.contains("[plugins.anilist] # note"));
+        assert!(!text.contains("[plugins.anilist.approved]"));
+        let cfg = Config::parse(&text).unwrap();
+        let e = &cfg.plugins.entries["anilist"];
+        assert!(e.enabled);
+        assert_eq!(e.approved, perms);
+        assert_eq!(e.settings["a"], toml::Value::Integer(1));
+        assert_eq!(cfg.libraries.len(), 1);
+
+        set_plugin(&path, "hook-logger", Some(true), None).unwrap();
+        set_plugin(&path, "anilist", Some(false), None).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.plugins.entries["hook-logger"].enabled);
+        assert!(!cfg.plugins.entries["anilist"].enabled);
+        assert_eq!(cfg.plugins.entries["anilist"].approved, perms);
+        assert!(set_plugin(&path, "../x", Some(true), None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn add_and_remove_libraries_keep_the_rest() {
